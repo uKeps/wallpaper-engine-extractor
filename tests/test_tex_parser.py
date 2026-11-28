@@ -253,6 +253,39 @@ class ExtractTexTest(TempDirCase):
         with pillow(False):
             self.assertEqual([p.name for p in self.extract(tex, "multi")], ["multi.bmp", "multi_1.bmp"])
 
+    @unittest.skipUnless(tp.HAS_PILLOW, "Pillow not installed")
+    def test_gif_spans_multiple_sprite_sheets(self):
+        from PIL import Image
+        red = b"\xff\x00\x00\xff" * 4
+        blue = b"\x00\x00\xff\xff" * 4
+        tex = tex_bytes(
+            flags=tp.FLAG_IS_GIF, size=(2, 2),
+            images=[[mip(2, 2, red)], [mip(2, 2, blue)]],
+            texs="TEXS0003", gif_size=(2, 2),
+            frames=[(0, 0.1, 0, 0, 2, 0, 0, 2), (1, 0.1, 0, 0, 2, 0, 0, 2)],
+        )
+        paths = self.extract(tex, "multisheet")
+        gif_path = [p for p in paths if p.suffix == ".gif"][0]
+        with Image.open(gif_path) as gif:
+            self.assertEqual(gif.n_frames, 2)
+            gif.seek(0)
+            self.assertEqual(gif.convert("RGB").getpixel((0, 0)), (255, 0, 0))
+            gif.seek(1)
+            self.assertEqual(gif.convert("RGB").getpixel((0, 0)), (0, 0, 255))
+
+    def test_8k_rgba8888_lz4_decompressed_size_is_allowed(self):
+        # 8192x8192 RGBA8888 sprite sheet is 256 MiB (268,435,456 bytes), above RePKG's decimal 250 MB cap
+        sheet_bytes = 8192 * 8192 * 4
+        self.assertGreaterEqual(tp.MAX_MIPMAP_BYTES, sheet_bytes)
+        tex = tex_bytes(size=(4, 4), images=[[mip(4, 4, b"\0" * 64, lz4=True)]])
+        at = tex.index(struct.pack("<ii", 1, 64)) + 4
+        patched = tex[:at] + struct.pack("<i", sheet_bytes) + tex[at + 4:]
+        with mock.patch.object(tp, "lz4_decompress", return_value=b"ok") as dec:
+            info = tp.parse_tex(patched)
+        dec.assert_called_once()
+        self.assertEqual(dec.call_args.args[1], sheet_bytes)
+        self.assertEqual(info.images[0][0].data, b"ok")
+
 
 class CorruptTexTest(TempDirCase):
     def valid_files(self):
@@ -321,12 +354,21 @@ class CorruptTexTest(TempDirCase):
             (0, -0.5, 0, 0, 2, 0, 0, 2),
             (0, 1000.0, 0, 0, 2, 0, 0, 2),
             (0, 0.1, 0, 0, 0, 0, 0, 0),
+            (0, 0.1, 0, 0, 5000, 0, 0, 5000),  # exceeds 4x4 sprite sheet bounds
         ]
         for n, frame in enumerate(bad_frames):
             tex = tex_bytes(flags=tp.FLAG_IS_GIF, size=(4, 4), images=[[mip(4, 4, b"\0" * 64)]],
                             texs="TEXS0002", frames=[frame])
             with self.subTest(n=n), self.assertRaises(ValueError):
                 self.extract(tex, f"badgif{n}")
+
+    def test_gif_inf_dimensions_and_huge_decoded_rgba_raise_value_error(self):
+        tex = tex_bytes(flags=tp.FLAG_IS_GIF, size=(4, 4), images=[[mip(4, 4, b"\0" * 64)]],
+                        texs="TEXS0002", frames=[(0, 0.1, 0, 0, float("inf"), 0, 0, 2)])
+        with self.assertRaises(ValueError):
+            tp.parse_tex(tex)
+        with self.assertRaises(ValueError):
+            tp.decode_pixels(tp.DXT1, 32768, 32768, b"\0" * 16)
 
 
 if __name__ == "__main__":

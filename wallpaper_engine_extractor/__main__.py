@@ -7,7 +7,7 @@ from importlib import metadata
 from pathlib import Path
 
 from wallpaper_engine_extractor.extractor import extract_package, wallpaper_output_name
-from wallpaper_engine_extractor.steam_finder import wallpaper_from_folder
+from wallpaper_engine_extractor.steam_finder import find_wallpaper_assets
 from wallpaper_engine_extractor.tex_parser import extract_tex_file
 from wallpaper_engine_extractor.video_extractor import extract_video_file, SUPPORTED_VIDEO_EXTENSIONS
 
@@ -60,26 +60,6 @@ def package_version() -> str:
         return "unknown"
 
 
-def find_wallpaper_assets(directory: Path) -> tuple[list[tuple[Path, Path]], list[tuple[str, str]]]:
-    """Every (wallpaper folder, .pkg or video) under a directory, like RePKG's -r,
-    plus (title, reason) for the wallpaper folders that have nothing to extract."""
-    folders = {p.parent for pattern in ("*.pkg", "project.json") for p in directory.rglob(pattern)}
-    found, skipped = [], []
-    for folder in sorted(folders):
-        if not (folder / "project.json").is_file():
-            # Loose packages with no wallpaper metadata: each one is its own wallpaper
-            found.extend((pkg, pkg) for pkg in sorted(folder.glob("*.pkg")))
-            continue
-        wallpaper = wallpaper_from_folder(folder)
-        if wallpaper.asset_path:
-            found.append((folder, wallpaper.asset_path))
-        elif wallpaper.wp_type in ("web", "application"):
-            skipped.append((wallpaper.title, f"{wallpaper.wp_type} wallpaper, nothing to extract"))
-        else:
-            skipped.append((wallpaper.title, "no .pkg or video found"))
-    return found, skipped
-
-
 def run_cli(args):
     """Execute the extraction in CLI mode."""
     if not args.input or not args.input.strip():
@@ -97,15 +77,24 @@ def run_cli(args):
             kind, output_root = "wallpaper", output_dir or input_path.parent / f"{input_path.name}_extracted"
             used_names: set[str] = set()
             for folder, asset in wallpapers:
-                name = wallpaper_output_name(folder)
+                base = wallpaper_output_name(folder)
+                name = base
                 if name.casefold() in used_names:
-                    name = f"{name} ({folder.name})"
+                    tag = folder.parent.name if folder.is_file() else folder.name
+                    candidate = f"{base} ({tag})" if tag and tag.casefold() != base.casefold() else ""
+                    if candidate and candidate.casefold() not in used_names:
+                        name = candidate
+                    else:
+                        idx = 2
+                        while f"{base} ({idx})".casefold() in used_names:
+                            idx += 1
+                        name = f"{base} ({idx})"
                 used_names.add(name.casefold())
                 jobs.append((name, asset, output_root / name))
         elif not skipped:
             # Loose textures, like RePKG's -t: converted next to themselves, or mirrored into -o
             kind, output_root = "texture", output_dir or input_path
-            for tex in sorted(input_path.rglob("*.tex")):
+            for tex in sorted(p for p in input_path.rglob("*") if p.is_file() and p.suffix.lower() == ".tex"):
                 rel = tex.relative_to(input_path)
                 jobs.append((rel.as_posix(), tex, output_root / rel.parent))
         if not jobs:
@@ -154,7 +143,7 @@ def list_installed_wallpapers():
         print(f"    {location}")
 
 
-def _launch_gui(path: Path | None = None):
+def _launch_gui(paths: Path | list[Path] | None = None):
     try:
         from wallpaper_engine_extractor.gui import main as launch_gui
     except ImportError as e:
@@ -165,7 +154,7 @@ def _launch_gui(path: Path | None = None):
             )
             sys.exit(1)
         raise
-    launch_gui(path)
+    launch_gui(paths)
 
 
 def main():
@@ -173,10 +162,11 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
 
-    # The exe has no console (sys.stdout is None): a file dropped on its icon, or opened with it,
-    # goes to the window instead of being extracted silently next to that file
-    if sys.stdout is None and len(sys.argv) == 2 and not sys.argv[1].startswith("-"):
-        _launch_gui(Path(sys.argv[1]))
+    # The exe has no console (sys.stdout is None): files dropped on its icon, or opened with it,
+    # go to the window instead of being extracted silently next to those files
+    if sys.stdout is None and len(sys.argv) >= 2 and not any(a.startswith("-") for a in sys.argv[1:]):
+        dropped = [Path(a) for a in sys.argv[1:]]
+        _launch_gui(dropped[0] if len(dropped) == 1 else dropped)
         return
 
     # If no arguments are provided, default to launching the GUI
@@ -232,7 +222,7 @@ def main():
         return
 
     if args.gui or args.input is None:
-        _launch_gui()
+        _launch_gui(Path(args.input) if args.input else None)
     else:
         run_cli(args)
 

@@ -43,11 +43,14 @@ FIF_EXTENSIONS = (
 ).split()
 IMAGE_SIGNATURES = ((b"\x89PNG\r\n\x1a\n", "png"), (b"\xFF\xD8\xFF", "jpg"), (b"GIF8", "gif"), (b"BM", "bmp"))
 
-# Safety limits, same values as RePKG.Application/Constants.cs
+# Safety limits (RePKG uses 250_000_000, but Wallpaper Engine emits 8192x8192 RGBA8888
+# animated sprite sheets = 268,435,456 bytes = 256 MiB, so allow up to 512 MiB per mipmap,
+# capped at 2 GiB total across all mipmaps in a single .tex file).
 MAX_IMAGES = 100
 MAX_MIPMAPS = 32
 MAX_FRAMES = 100_000
-MAX_MIPMAP_BYTES = 250_000_000
+MAX_MIPMAP_BYTES = 512 * 1024 * 1024
+MAX_TOTAL_MIPMAP_BYTES = 2 * 1024 * 1024 * 1024
 
 
 @dataclass
@@ -240,9 +243,17 @@ def parse_tex(data: bytes) -> TexInfo:
         raise ValueError(f"Unknown FreeImage format {image_format}")
 
     images = []
+    total_bytes = 0
     for _ in range(image_count):
         mipmap_count = r.count("mipmap count", MAX_MIPMAPS)
-        images.append([_read_mipmap(r, version) for _ in range(mipmap_count)])
+        mips = []
+        for _ in range(mipmap_count):
+            mip_obj = _read_mipmap(r, version)
+            total_bytes += len(mip_obj.data)
+            if total_bytes > MAX_TOTAL_MIPMAP_BYTES:
+                raise ValueError(f"Corrupt .tex file: total mipmap data exceeds {MAX_TOTAL_MIPMAP_BYTES} bytes")
+            mips.append(mip_obj)
+        images.append(mips)
 
     info = TexInfo(container, fmt, flags, tex_w, tex_h, img_w, img_h, image_format, images)
 
@@ -257,7 +268,10 @@ def parse_tex(data: bytes) -> TexInfo:
         info.frames = [Frame(*struct.unpack(layout, r.take(32, "frame"))) for _ in range(frame_count)]
         # TEXS0001/0002 don't store the GIF size; RePKG takes it from the first frame.
         if (info.gif_width == 0 or info.gif_height == 0) and info.frames:
-            info.gif_width, info.gif_height = int(info.frames[0].width), int(info.frames[0].height)
+            fw, fh = info.frames[0].width, info.frames[0].height
+            if not (math.isfinite(fw) and math.isfinite(fh)):
+                raise ValueError("Corrupt GIF frame dimensions")
+            info.gif_width, info.gif_height = int(fw), int(fh)
 
     return info
 
@@ -341,6 +355,8 @@ def decode_pixels(fmt: int, width: int, height: int, data: bytes) -> bytes:
     if width <= 0 or height <= 0:
         raise ValueError(f"Invalid mipmap size {width}x{height}")
     pixels = width * height
+    if pixels * 4 > MAX_MIPMAP_BYTES:
+        raise ValueError(f"Mipmap size {width}x{height} exceeds maximum decoded buffer ({MAX_MIPMAP_BYTES} bytes)")
     if fmt in (DXT1, DXT3, DXT5):
         need = ((width + 3) // 4) * ((height + 3) // 4) * (8 if fmt == DXT1 else 16)
     else:
@@ -442,38 +458,50 @@ def _crop_size(info: TexInfo, mip: Mipmap) -> tuple[int, int]:
 
 def _save_gif(info: TexInfo, path: Path) -> Path:
     """Assemble the TEXS frames into an animated GIF (RePKG's TexToImageConverter.ConvertToGif)."""
-    sheets = []
-    for image in info.images:
+    # Group frames by sheet so each sprite sheet is decoded once and closed before the next,
+    # avoiding both 5x256 MiB simultaneous RAM and interleaved-sheet re-decoding.
+    grouped: dict[int, list[tuple[int, Frame]]] = {}
+    for idx, f in enumerate(info.frames):
+        if not 0 <= f.image_id < len(info.images):
+            raise ValueError(f"GIF frame points to missing image {f.image_id}")
+        grouped.setdefault(f.image_id, []).append((idx, f))
+
+    frames: list = [None] * len(info.frames)
+    durations: list[int] = [0] * len(info.frames)
+    for image_id, items in grouped.items():
+        image = info.images[image_id]
         if not image:
             raise ValueError("Animated texture has an image without mipmaps")
         mip = image[0]
         if info.image_format == FIF_UNKNOWN:
             rgba = decode_pixels(info.format, mip.width, mip.height, mip.data)
-            sheets.append(Image.frombytes("RGBA", (mip.width, mip.height), rgba))
+            sheet = Image.frombytes("RGBA", (mip.width, mip.height), rgba)
         else:
-            sheets.append(Image.open(io.BytesIO(mip.data)).convert("RGBA"))
-
-    frames, durations = [], []
-    for f in info.frames:
-        if not 0 <= f.image_id < len(sheets):
-            raise ValueError(f"GIF frame points to missing image {f.image_id}")
-        # Rotated frames store their size in height_x/width_y instead of width/height.
-        width = f.width if f.width != 0 else f.height_x
-        height = f.height if f.height != 0 else f.width_y
-        if not all(math.isfinite(v) for v in (f.x, f.y, width, height, f.frametime)) or not 0 <= f.frametime <= 655:
-            raise ValueError("Corrupt GIF frame metadata")
-        crop_w, crop_h = int(abs(width)), int(abs(height))
-        if crop_w == 0 or crop_h == 0:
-            raise ValueError("Corrupt GIF frame with zero size")
-        x, y = int(min(f.x, f.x + width)), int(min(f.y, f.y + height))
-        frame = sheets[f.image_id].crop((x, y, x + crop_w, y + crop_h))
-        # Quarter turns, clockwise like RePKG's ImageSharp Rotate; Pillow rotates counter-clockwise.
-        angle = math.atan2((height > 0) - (height < 0), (width > 0) - (width < 0))
-        degrees = round(-(angle - math.pi / 4) * 180 / math.pi)
-        if degrees % 360:
-            frame = frame.rotate(-degrees, expand=True)
-        frames.append(frame)
-        durations.append(round(f.frametime * 100) * 10)  # GIF delays are in centiseconds
+            with Image.open(io.BytesIO(mip.data)) as opened:
+                sheet = opened.convert("RGBA")
+        try:
+            for idx, f in items:
+                # Rotated frames store their size in height_x/width_y instead of width/height.
+                width = f.width if f.width != 0 else f.height_x
+                height = f.height if f.height != 0 else f.width_y
+                if not all(math.isfinite(v) for v in (f.x, f.y, width, height, f.frametime)) or not 0 <= f.frametime <= 655:
+                    raise ValueError("Corrupt GIF frame metadata")
+                crop_w, crop_h = int(abs(width)), int(abs(height))
+                if crop_w == 0 or crop_h == 0:
+                    raise ValueError("Corrupt GIF frame with zero size")
+                if crop_w > sheet.width or crop_h > sheet.height:
+                    raise ValueError(f"Corrupt GIF frame size {crop_w}x{crop_h} exceeds sheet {sheet.width}x{sheet.height}")
+                x, y = int(min(f.x, f.x + width)), int(min(f.y, f.y + height))
+                frame = sheet.crop((x, y, x + crop_w, y + crop_h))
+                # Quarter turns, clockwise like RePKG's ImageSharp Rotate; Pillow rotates counter-clockwise.
+                angle = math.atan2((height > 0) - (height < 0), (width > 0) - (width < 0))
+                degrees = round(-(angle - math.pi / 4) * 180 / math.pi)
+                if degrees % 360:
+                    frame = frame.rotate(-degrees, expand=True)
+                frames[idx] = frame
+                durations[idx] = round(f.frametime * 100) * 10  # GIF delays are in centiseconds
+        finally:
+            sheet.close()
 
     frames[0].save(path, save_all=True, append_images=frames[1:], duration=durations, loop=0, disposal=2)
     return path

@@ -11,7 +11,7 @@ from unittest import mock
 
 from builders import mip, pkg_bytes, scene_pkg_entries, tex_bytes
 from wallpaper_engine_extractor import tex_parser as tp
-from wallpaper_engine_extractor.extractor import extract_package, parse_package, wallpaper_output_name
+from wallpaper_engine_extractor.extractor import compose_scene_image, extract_package, parse_package, wallpaper_output_name
 from wallpaper_engine_extractor import steam_finder
 from wallpaper_engine_extractor.steam_finder import wallpaper_from_folder
 
@@ -204,6 +204,176 @@ class PackageTest(unittest.TestCase):
             extract_package(self.pkg, self.out, log_callback=self.logs.append)
 
 
+@unittest.skipUnless(tp.HAS_PILLOW, "Pillow not installed")
+class SceneComposeTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.out = self.tmp / "out"
+        self.pkg = self.tmp / "scene.pkg"
+        self.logs = []
+
+    def _solid_tex(self, w: int, h: int, rgba: tuple[int, int, int, int]) -> bytes:
+        return tex_bytes(size=(w, h), images=[[mip(w, h, bytes(rgba) * (w * h))]])
+
+    def _build_scene(self, scene_dict: dict, layers: dict[str, tuple[bytes, str]]) -> dict[str, bytes]:
+        """Build a scene.pkg entry dict: layers maps name -> (tex_bytes, blending)."""
+        entries = {"scene.json": json.dumps(scene_dict).encode()}
+        for name, (raw_tex, blending) in layers.items():
+            entries[f"models/{name}.json"] = json.dumps({"material": f"materials/{name}.json"}).encode()
+            entries[f"materials/{name}.json"] = json.dumps({
+                "passes": [{"blending": blending, "textures": [name]}]
+            }).encode()
+            entries[f"materials/{name}.tex"] = raw_tex
+        return entries
+
+    def _extract(self, entries: dict[str, bytes], title: str = "Composed Scene"):
+        self.pkg.write_bytes(pkg_bytes(entries))
+        (self.tmp / "project.json").write_text(json.dumps({"title": title}))
+        return extract_package(self.pkg, self.out, cleanup_non_images=True, log_callback=self.logs.append)
+
+    def test_composes_layers_with_y_up_origin_parent_and_blending(self):
+        from PIL import Image
+        scene = {
+            "general": {"orthogonalprojection": {"width": 16, "height": 16}, "clearcolor": "0 0 0"},
+            "objects": [
+                # Full red background
+                {"id": 1, "image": "models/bg.json", "origin": "8 8 0", "size": "16 16"},
+                # Parent group at top-left in Y-up (x=4, y=12 -> Pillow y=4)
+                {"id": 2, "origin": "4 12 0", "visible": True},
+                # Child semi-transparent blue square at parent's origin
+                {"id": 3, "parent": 2, "image": "models/overlay.json", "origin": "0 0 0", "size": "8 8", "alpha": 0.5},
+                # Additive green patch at bottom-right in Y-up (x=12, y=4 -> Pillow y=12)
+                {"id": 4, "image": "models/glow.json", "origin": "12 4 0", "size": "8 8"},
+                # Hidden parent whose child must not render
+                {"id": 5, "origin": "8 8 0", "visible": False},
+                {"id": 6, "parent": 5, "image": "models/hidden.json", "origin": "0 0 0", "size": "16 16"},
+            ],
+        }
+        entries = self._build_scene(scene, {
+            "bg": (self._solid_tex(16, 16, (200, 0, 0, 255)), "normal"),
+            "overlay": (self._solid_tex(8, 8, (0, 0, 200, 255)), "translucent"),
+            "glow": (self._solid_tex(8, 8, (0, 120, 0, 255)), "additive"),
+            "hidden": (self._solid_tex(16, 16, (255, 255, 255, 255)), "normal"),
+        })
+        paths = self._extract(entries, title="Shore Test")
+        composed = self.out / "Shore Test.png"
+        self.assertTrue(composed.is_file())
+        self.assertIn("Composed wallpaper: Shore Test.png", self.logs)
+        self.assertIn(composed.resolve(), paths)
+
+        with Image.open(composed) as im:
+            self.assertEqual(im.size, (16, 16))
+            # Top-left (4, 4): 50% blue over red(200,0,0) -> ~(100, 0, 100)
+            r, g, b = im.getpixel((4, 4))
+            self.assertTrue(95 <= r <= 105 and g == 0 and 95 <= b <= 105, (r, g, b))
+            # Bottom-right (12, 12): red(200,0,0) + green(0,120,0) -> (200, 120, 0)
+            self.assertEqual(im.getpixel((12, 12)), (200, 120, 0))
+            # Top-right (12, 4): untouched red background (hidden white layer ignored)
+            self.assertEqual(im.getpixel((12, 4)), (200, 0, 0))
+
+    def test_negative_scale_flip_tint_alignment_and_rotation(self):
+        from PIL import Image
+        # 2x1 horizontal strip: left pixel red, right pixel green
+        strip_pixels = bytes([255, 0, 0, 255, 0, 255, 0, 255])
+        strip_tex = tex_bytes(size=(2, 1), images=[[mip(2, 1, strip_pixels)]])
+        scene = {
+            "general": {"orthogonalprojection": {"width": 16, "height": 16}, "clearcolor": "0 0 0"},
+            "objects": [
+                {"image": "models/bg.json", "origin": "8 8 0", "size": "16 16"},
+                # Flipped horizontally (scale.x = -2), aligned bottomleft at (0, 0) -> covers x=0..4, y_px=14..16
+                # After horizontal flip, left half becomes green, right half becomes red; tint (1, 0.5, 1) dims green
+                {
+                    "image": "models/strip.json",
+                    "alignment": "bottomleft",
+                    "origin": "0 0 0",
+                    "size": "2 2",
+                    "scale": "-2 1 1",
+                    "color": "1 0.5 1",
+                },
+                # Rotated 90 deg CCW (pi/2 rad) at center (12, 8): left=red moves to bottom, right=green moves to top
+                {
+                    "image": "models/rot.json",
+                    "origin": "12 8 0",
+                    "size": "4 2",
+                    "angles": "0 0 1.5707963",
+                },
+            ],
+        }
+        entries = self._build_scene(scene, {
+            "bg": (self._solid_tex(16, 16, (10, 10, 10, 255)), "normal"),
+            "strip": (strip_tex, "translucent"),
+            "rot": (strip_tex, "translucent"),
+        })
+        self._extract(entries, title="Transform Test")
+        with Image.open(self.out / "Transform Test.png") as im:
+            # Bottom-left flipped strip: left pixel green tinted to ~128, right pixel red
+            self.assertLess(im.getpixel((0, 15))[0], 20)
+            self.assertGreater(im.getpixel((0, 15))[1], 115)
+            self.assertGreater(im.getpixel((3, 15))[0], 230)
+            # Rotated strip at (12, 8): top is green, bottom is red
+            self.assertGreater(im.getpixel((12, 6))[1], 200)
+            self.assertGreater(im.getpixel((12, 9))[0], 200)
+
+    def test_single_visible_layer_and_huge_projection_fall_back_safely(self):
+        # 1 visible + 1 hidden layer -> skip composition and copy original single layer
+        scene = {
+            "general": {"orthogonalprojection": {"width": 64, "height": 64}},
+            "objects": [
+                {"image": "models/bg.json", "origin": "32 32 0", "size": "64 64", "visible": True},
+                {"image": "models/alt.json", "origin": "32 32 0", "size": "64 64", "visible": False},
+            ],
+        }
+        entries = self._build_scene(scene, {
+            "bg": (self._solid_tex(64, 64, (50, 100, 150, 255)), "translucent"),
+            "alt": (self._solid_tex(64, 64, (255, 0, 0, 255)), "translucent"),
+        })
+        self._extract(entries, title="Single Visible")
+        self.assertIn("Main image: Single Visible.png", self.logs)
+        self.assertEqual(
+            (self.out / "Single Visible.png").read_bytes(),
+            (self.out / "materials/bg.png").read_bytes(),
+        )
+
+        # Oversized projection must return None without allocating
+        huge_root = self.tmp / "huge"
+        huge_root.mkdir()
+        (huge_root / "scene.json").write_text(json.dumps({
+            "general": {"orthogonalprojection": {"width": 999999, "height": 999999}},
+            "objects": [],
+        }))
+        self.assertIsNone(compose_scene_image(huge_root, {}, huge_root / "out.png"))
+
+    def test_corrupt_nan_unhashable_and_parent_self_loop_never_crash(self):
+        from PIL import Image
+        # NaN/Inf/bool/unhashable id/parent + self-loop parent must not raise or double-apply
+        scene = {
+            "general": {"orthogonalprojection": {"width": 16, "height": 16}, "clearcolor": "nan 0 0"},
+            "objects": [
+                {"id": [1], "image": "models/bg.json", "origin": "8 8 0", "size": "16 16"},
+                {"id": 11, "parent": [1], "image": "models/bg.json", "origin": "inf nan 0", "size": "16 16", "scale": True},
+                {"id": 10, "parent": 10, "image": "models/fg.json", "origin": "8 8 0", "size": "8 8", "scale": "0.5 0.5", "alpha": 0.5},
+            ],
+        }
+        entries = self._build_scene(scene, {
+            "bg": (self._solid_tex(16, 16, (100, 0, 0, 255)), "normal"),
+            "fg": (self._solid_tex(8, 8, (0, 200, 0, 255)), "translucent"),
+        })
+        self._extract(entries, title="Resilient Scene")
+        with Image.open(self.out / "Resilient Scene.png") as im:
+            # Self-loop id=10 applied once (scale 0.5 -> 4x4 at center, alpha 0.5 -> green ~100, not squared 0.25!)
+            r, g, _b = im.getpixel((8, 8))
+            self.assertTrue(45 <= r <= 55 and 95 <= g <= 105, (r, g))
+
+        # Reserved Windows names with extensions/spaces before dot are sanitized before the dot
+        for raw_title in ("CON.1", "CON .1"):
+            d = self.tmp / f"res_{raw_title}"
+            d.mkdir()
+            (d / "project.json").write_text(json.dumps({"title": raw_title}))
+            self.assertEqual(wallpaper_output_name(d), "CON_.1")
+
+
 class FolderTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -335,6 +505,14 @@ class FolderTest(unittest.TestCase):
                 mock.patch.object(cli, "_launch_gui") as gui, mock.patch.object(cli, "run_cli") as run:
             cli.main()
         gui.assert_called_once_with(Path("scene.pkg"))
+        run.assert_not_called()
+
+    def test_exe_without_console_opens_multiple_dropped_files_in_window(self):
+        from wallpaper_engine_extractor import __main__ as cli
+        with mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "argv", ["exe", "a.pkg", "b.pkg"]), \
+                mock.patch.object(cli, "_launch_gui") as gui, mock.patch.object(cli, "run_cli") as run:
+            cli.main()
+        gui.assert_called_once_with([Path("a.pkg"), Path("b.pkg")])
         run.assert_not_called()
 
     def test_cli_empty_input_is_rejected(self):

@@ -54,7 +54,7 @@ else:
     PRIMARY_COLOR = "#18181b"
     PRIMARY_TEXT = "#fafafa"
     PRIMARY_HOVER = "#3f3f46"
-    SECONDARY_HOVER = "#f4f4f5"
+    SECONDARY_HOVER = "#e4e4e7"
     ACCENT_COLOR = "#16a34a"
     WARNING_COLOR = "#b45309"
     ERROR_COLOR = "#dc2626"
@@ -217,8 +217,11 @@ class ModernButton(tk.Label):
         if self._image:
             self.configure(image=self._image, text=self.text, fg=fg, padx=0, pady=0, cursor=cursor)
         else:
-            self.configure(image="", text=self.text, fg=fg, bg=fill or self.master["bg"],
-                           padx=self.pad[0], pady=self.pad[1], cursor=cursor)
+            self.configure(
+                image="", text=self.text, fg=fg, bg=fill or self.master["bg"],
+                highlightbackground=outline or self.master["bg"],
+                padx=self.pad[0], pady=self.pad[1], cursor=cursor,
+            )
 
     def _set_hover(self, hover: bool):
         if self.variant != "disabled" and hover != self.hover:
@@ -240,14 +243,31 @@ class Card(tk.Canvas):
                  dash: bool = False, radius: int = 12, anchor: str = "center"):
         super().__init__(master, width=px(width), height=px(height), bg=master["bg"], highlightthickness=0, bd=0)
         self.size, self.radius, self.dash = (px(width), px(height)), px(radius), dash
+        self._anchor = anchor
+        self._fill, self._outline = fill, outline
         self.inner = tk.Frame(self, bg=fill)
         if anchor == "center":
-            self.create_window(self.size[0] / 2, self.size[1] / 2, window=self.inner)
+            self._inner_id = self.create_window(self.size[0] / 2, self.size[1] / 2, window=self.inner)
         else:  # full width, so widgets can sit at either end
-            self.create_window(px(14), self.size[1] / 2, window=self.inner, anchor="w", width=self.size[0] - px(28))
+            self._inner_id = self.create_window(
+                px(14), self.size[1] / 2, window=self.inner, anchor="w", width=self.size[0] - px(28)
+            )
         self.paint(fill, outline)
 
+    def set_height(self, height: int):
+        new_h = px(height)
+        if new_h == self.size[1]:
+            return
+        self.size = (self.size[0], new_h)
+        self.configure(height=new_h)
+        if self._anchor == "center":
+            self.coords(self._inner_id, self.size[0] / 2, new_h / 2)
+        else:
+            self.coords(self._inner_id, px(14), new_h / 2)
+        self.paint(self._fill, self._outline)
+
     def paint(self, fill: str, outline: str | None):
+        self._fill, self._outline = fill, outline
         self.delete("shape")
         self._image = rounded(*self.size, self.radius, fill, outline, self.dash)
         if self._image:
