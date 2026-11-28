@@ -196,3 +196,46 @@ def find_installed_wallpapers() -> list[WallpaperInfo]:
             if wallpaper:
                 wallpapers.append(wallpaper)
     return wallpapers
+
+
+def find_wallpaper_assets(directory: Path) -> tuple[list[tuple[Path, Path]], list[tuple[str, str]]]:
+    """Every (wallpaper folder, .pkg or video) under a directory, like RePKG's -r,
+    plus (title, reason) for the wallpaper folders that have nothing to extract."""
+    folders: set[Path] = set()
+    try:
+        for p in directory.rglob("*"):
+            if p.is_file() and (p.suffix.lower() == ".pkg" or p.name.casefold() == "project.json"):
+                folders.add(p.parent)
+    except OSError:
+        pass
+    found, skipped = [], []
+    for folder in sorted(folders):
+        has_project = any(
+            p.is_file() and p.name.casefold() == "project.json"
+            for p in _safe_iterdir(folder)
+        )
+        if not has_project:
+            # Loose packages with no wallpaper metadata: each one is its own wallpaper
+            pkgs = sorted(
+                (p for p in _safe_iterdir(folder) if p.is_file() and p.suffix.lower() == ".pkg"),
+                key=lambda p: p.name.casefold(),
+            )
+            found.extend((pkg, pkg) for pkg in pkgs)
+            continue
+        wallpaper = wallpaper_from_folder(folder)
+        if wallpaper is None:
+            continue
+        if wallpaper.asset_path:
+            found.append((folder, wallpaper.asset_path))
+        elif wallpaper.wp_type in ("web", "application"):
+            skipped.append((wallpaper.title, f"{wallpaper.wp_type} wallpaper, nothing to extract"))
+        else:
+            skipped.append((wallpaper.title, "no .pkg or video found"))
+    return found, skipped
+
+
+def _safe_iterdir(folder: Path) -> list[Path]:
+    try:
+        return list(folder.iterdir())
+    except OSError:
+        return []

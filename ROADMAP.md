@@ -7,7 +7,7 @@
 <!-- Ordered; the top item is what starts when Now frees up. At most 10. -->
 1. winget: write portable manifests for 1.2.0 (`uKeps.WallpaperEngineExtractor`) and submit to microsoft/winget-pkgs — why: no Wallpaper Engine extractor is on winget; Windows is the main audience
 2. AUR: `wallpaper-engine-extractor` PKGBUILD built with python-build/python-installer from the release tarball — why: empty niche, low effort
-3. Batch extraction in the GUI: multi-select, type filter (`scene`/`video`), skip already extracted, duplicate-title collision handling — why: `Find in Steam` already has search, and every competitor GUI with over 2k downloads has batch mode
+3. Batch polish in the GUI: type filter (`scene`/`video`) and skip-already-extracted option — why: multi-select, multi-drop and duplicate-title handling are in; these two round out large-library batch runs
 4. Demo GIF in the README (Find in Steam → Extract → Open folder) — why: search visitors decide on the first screen
 5. AlternativeTo listing as a RePKG alternative — why: discovery outside GitHub search
 
@@ -16,9 +16,9 @@
 | ID | Problem | Risk if ignored | Fix idea |
 |----|---------|-----------------|----------|
 | D1 | The exe is built windowed (`console=False`, `sys.stdout` is `None`), so CLI flags passed to it print nothing (`--version`, `--list-wallpapers`). A single file opened with the exe now opens the window (2026-11-20, #12) | Users of the winget command alias think the CLI is broken | Keep docs saying the CLI is from source; or `AttachConsole` + reopen `CONOUT$` / ship a separate console shim |
-| D2 | Main image is picked heuristically (first full-screen layer in scene.json, else largest texture) | Scenes built from partial layers, puppets or video backgrounds get the wrong or no main image | Compose image layers from scene.json (position, scale, alpha), roughly 12–20h |
+| D2 | Scene composition covers static 2D image layers (position, alignment, scale, rotation, alpha, tint, normal/translucent/additive blending); live shaders, particles, puppets and video backgrounds are not rendered | Scenes driven primarily by shaders, 3D puppets or video layers won't match the live engine frame | Only solvable by running an actual shader/engine renderer |
 | D3 | Unsigned PyInstaller onefile exe | Defender/SmartScreen false positives, manual review on winget | See O1 |
-| D4 | `WallpaperBrowserDialog` decodes all preview thumbnails before showing the list, and only the main window has Tk smoke tests (`tests/test_gui.py`, skipped without a display) | Slow startup on Workshop libraries with 500+ items; browser regressions rely on manual checks | Lazy/incremental thumbnail decoding in batches; a smoke test for `WallpaperBrowserDialog` |
+| D4 | `WallpaperBrowserDialog` decodes all preview thumbnails before showing the list | Slow startup on Workshop libraries with 500+ items | Lazy/incremental thumbnail decoding in batches |
 
 ## Decisions pending
 <!-- Questions only a human can settle. Each states the options and a recommendation. -->
@@ -38,6 +38,7 @@
 
 ## Done (recent)
 <!-- Last ~10 items, newest first, each with its PR/commit. Older ones: delete; git has them. -->
+- 2026-11-28 — v1.3.0: GUI batch extraction (multi-select in Find in Steam, multi-file Browse, cross-platform multi-drop, scrollable queue with stop/progress and duplicate-title handling), 2D `scene.json` layer compositor, 8K RGBA8888 (256 MiB) `.tex` sprite-sheet support, Linux default file manager (`gio open`) fix, and Windows/Linux UI+UX+QA hardening
 - 2026-11-20 — Dropped PyPI publishing: the exe is the product, other platforms run from source (#16)
 - 2026-11-20 — v1.2.0 tagged: exe and checksum on the GitHub release (#15)
 - 2026-11-20 — New look: neutral zinc palette (follows the Windows light/dark setting), dashed drop zone, file card with preview and status, footer actions, log behind "Show log"; crisp on scaled Windows displays (DPI aware) with a dark title bar; first Tk smoke tests (#14)
