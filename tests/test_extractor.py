@@ -460,10 +460,11 @@ class PackageTest(unittest.TestCase):
 
     def test_reserved_marker_name(self):
         problems = []
-        paths = self.extract({".Wallpaper-Extractor.JSON": b"{}", f"{MARKER_NAME}/x.png": b"x", "a.png": b"x"},
+        paths = self.extract({".Wallpaper-Extractor.JSON": b"{}", f"{MARKER_NAME}/x.png": b"x", "a.png": b"x",
+                              ".wee-12345678/b.png": b"x"},
                              problems=problems)
         self.assertEqual([p.name for p in paths], ["a.png"])
-        self.assertEqual(len(problems), 2)
+        self.assertEqual(len(problems), 3)
         self.assertEqual(self.marker()["files"], ["a.png"])
 
     def test_is_extracted(self):

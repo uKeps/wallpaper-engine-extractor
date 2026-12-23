@@ -881,7 +881,7 @@ def extract_package(
                 reason = None
                 if depth > MAX_FOLDER_DEPTH + 1:
                     reason = "too many nested folders"
-                elif file_path.relative_to(stage).parts[0].casefold().startswith(MARKER_NAME):
+                elif file_path.relative_to(stage).parts[0].casefold().startswith((MARKER_NAME, TEMP_PREFIX)):
                     reason = "this name is reserved"
                 elif written + entry.length > pkg_size:
                     # Entries that share the same bytes: a tiny package could fill the disk
