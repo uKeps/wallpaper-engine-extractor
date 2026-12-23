@@ -7,6 +7,9 @@ directly: faster, and the lines they run show up in a coverage report.
 import contextlib
 import io
 import json
+import os
+import signal
+import subprocess
 import sys
 import tempfile
 import types
@@ -18,11 +21,14 @@ from unittest import mock
 from builders import mip, pkg_bytes, tex_bytes
 from wallpaper_engine_extractor import __main__ as cli
 from wallpaper_engine_extractor import steam_finder
+from wallpaper_engine_extractor.extractor import is_extracted
 from wallpaper_engine_extractor.video_extractor import extract_video_file
 
+ROOT = Path(__file__).resolve().parent.parent
 MP4_BYTES = b"\0\0\0\x18ftypisom" + b"\0" * 20
 RGBA_TEX = tex_bytes(size=(2, 2), images=[[mip(2, 2, b"\x10\x20\x30\xff" * 4)]])
 GOOD_PKG = pkg_bytes({"a.tex": RGBA_TEX})
+PARTIAL_PKG = pkg_bytes({"a.tex": RGBA_TEX, "bad.tex": b"junk", "worse.tex": b"junk"})
 
 
 class TempDirCase(unittest.TestCase):
@@ -43,17 +49,22 @@ class TempDirCase(unittest.TestCase):
 
 
 class CliTest(TempDirCase):
-    def run_cli(self, *args):
-        """Run main() with these arguments. Returns (exit code, everything it printed)."""
-        printed = io.StringIO()
+    def run_split(self, *args):
+        """Run main() with these arguments. Returns (exit code, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
         code = 0
         with mock.patch.object(sys, "argv", ["wallpaper-engine-extractor", *map(str, args)]), \
-                contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 cli.main()
             except SystemExit as e:
                 code = e.code or 0
-        return code, printed.getvalue()
+        return code, out.getvalue(), err.getvalue()
+
+    def run_cli(self, *args):
+        """Run main() with these arguments. Returns (exit code, everything it printed)."""
+        code, out, err = self.run_split(*args)
+        return code, out + err
 
     def test_single_tex_is_converted_next_to_itself(self):
         tex = self.tmp / "a.tex"
@@ -98,7 +109,7 @@ class CliTest(TempDirCase):
         (self.tmp / "empty").mkdir()
         code, out = self.run_cli(self.tmp / "empty")
         self.assertEqual(code, 1)
-        self.assertIn("No wallpaper (.pkg, video or .tex) found", out)
+        self.assertIn("No wallpaper (.pkg, .mpkg, video or .tex) found", out)
 
         ghost = self.wallpaper("444", "Ghost")  # a project.json, but its package is gone
         code, out = self.run_cli(ghost)
@@ -113,6 +124,156 @@ class CliTest(TempDirCase):
         code, out = self.run_cli(self.tmp / "library", "-o", out_dir)
         self.assertEqual(code, 0, out)
         self.assertEqual(sorted(d.name for d in out_dir.iterdir()), ["Same", "Same (2)", "Same (3)"])
+
+    def test_mpkg_alone_and_in_a_library(self):
+        phone = self.wallpaper("111", "Phone", {"wallpaper.mpkg": pkg_bytes({"a.tex": RGBA_TEX}, magic="PKGM0018")})
+        for source, folder in ((phone / "wallpaper.mpkg", "single"), (self.tmp / "library", "batch/Phone")):
+            code, out, err = self.run_split(source, "-o", self.tmp / folder.split("/")[0])
+            self.assertEqual((code, err), (0, ""), out)
+            self.assertIn("Done!", out)
+            self.assertTrue(list((self.tmp / folder).glob("a.[bp][mn][pg]")), out)
+
+    def test_empty_or_unsigned_package_is_an_error_on_stderr(self):
+        for name, data, reason in (("empty.pkg", pkg_bytes({}), "the package is empty"),
+                                   ("zero.mpkg", b"", "Not a Wallpaper Engine package"),
+                                   ("unsigned.pkg", pkg_bytes({"a.tex": RGBA_TEX}, magic="NOPE0001"),
+                                    "Not a Wallpaper Engine package"),
+                                   ("music.pkg", pkg_bytes({"a.mp3": b"ID3"}), "Nothing to extract")):
+            with self.subTest(name):
+                (self.tmp / name).write_bytes(data)
+                code, out, err = self.run_split(self.tmp / name, "-o", self.tmp / "out")
+                self.assertEqual(code, 1)
+                self.assertIn("Error during extraction: ", err)
+                self.assertIn(reason, err)
+                self.assertNotIn("Error", out)
+                self.assertNotIn("Done!", out)
+                self.assertFalse((self.tmp / "out").exists())
+
+    def test_errors_go_to_stderr_and_the_summary_tells(self):
+        self.wallpaper("111", "Good", {"scene.pkg": GOOD_PKG})
+        self.wallpaper("222", "Broken", {"scene.pkg": b"not a package at all"})
+        self.wallpaper("333", "Clock", {"index.html": b""}, wp_type="web")
+        self.wallpaper("444", "Partial", {"scene.pkg": PARTIAL_PKG})
+        out_dir = self.tmp / "out"
+        code, out, err = self.run_split(self.tmp / "library", "-o", out_dir)
+        self.assertEqual(code, 1)
+        lines = err.splitlines()
+        self.assertEqual(len(lines), 2, err)
+        self.assertTrue(lines[0].startswith("Error during extraction of Broken: Not a Wallpaper Engine package"))
+        self.assertTrue(lines[1].startswith("Warning: Partial: 2 file(s) couldn't be extracted (first: bad.tex: "))
+        self.assertIn('Skipped "Clock"', out)
+        self.assertEqual(out.splitlines()[-1], f"Finished with errors. Extracted 2 of 3 wallpaper(s) to: {out_dir} "
+                                               "(1 failed, 1 with missing files, 1 skipped)")
+
+    def test_second_run_skips_what_is_extracted(self):
+        self.wallpaper("111", "One", {"scene.pkg": GOOD_PKG})
+        self.wallpaper("222", "Two", {"clip.mp4": MP4_BYTES}, wp_type="video")
+        library, out_dir = self.tmp / "library", self.tmp / "out"
+
+        def times():
+            return {p: p.stat().st_mtime_ns for p in out_dir.rglob("*") if p.is_file()}
+
+        for flags in ((), ("--no-cleanup", "--all-mipmaps")):  # the same options count as already extracted
+            code, out, err = self.run_split(library, "-o", out_dir, *flags)
+            self.assertIn("Done! Extracted", out)
+            before = times()
+            code, out, err = self.run_split(library, "-o", out_dir, *flags)
+            self.assertEqual((code, err), (0, ""), out)
+            self.assertEqual(out.count("Already extracted, skipped"), 2)
+            self.assertEqual(out.splitlines()[-1], f"Done! Extracted 0 of 2 wallpaper(s) to: {out_dir} "
+                                                   "(2 already extracted, use --overwrite to redo)")
+            self.assertEqual(times(), before)
+
+        code, out, err = self.run_split(library, "-o", out_dir, *flags, "--overwrite")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(out.splitlines()[-1], f"Done! Extracted 2 of 2 wallpaper(s) to: {out_dir}")
+
+        package = library / "111/scene.pkg"  # a file given by name is always extracted
+        for _ in range(2):
+            code, out, err = self.run_split(package, "-o", out_dir / "One")
+            self.assertIn(f"Done! Output: {out_dir / 'One'}", out)
+
+    def test_same_title_added_later_gets_its_own_folder(self):
+        def package(name):
+            return {"scene.pkg": pkg_bytes({name: b"x"})}
+
+        self.wallpaper("777", "Rain", package("seven.png"))
+        library, out_dir = self.tmp / "library", self.tmp / "out"
+        self.run_cli(library, "-o", out_dir)
+        self.wallpaper("555", "Rain", package("five.png"))  # listed before the first one
+        code, out = self.run_cli(library, "-o", out_dir)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Extracted 1 of 2 wallpaper(s)", out)
+        self.assertEqual(sorted(p.relative_to(out_dir).as_posix() for p in out_dir.rglob("*.png")),
+                         ["Rain (555)/five.png", "Rain/seven.png"])
+
+    def test_partial_extraction_warns_and_is_done_again(self):
+        folder = self.wallpaper("111", "Partial", {"scene.pkg": PARTIAL_PKG})
+        out_dir = self.tmp / "out"
+        for _ in range(2):
+            code, out, err = self.run_split(self.tmp / "library", "-o", out_dir)
+            self.assertEqual(code, 0, err)
+            self.assertIn("Warning: Partial: 2 file(s)", err)
+            self.assertIn("Finished with errors. Extracted 1 of 1 wallpaper(s)", out)
+            self.assertNotIn("Done!", out)
+        code, out, err = self.run_split(folder / "scene.pkg", "-o", self.tmp / "single")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Warning: scene.pkg: 2 file(s)", err)
+        self.assertIn(f"Finished with errors. Output: {self.tmp / 'single'}", out)
+
+    @unittest.skipIf(sys.platform == "win32" or os.geteuid() == 0, "needs a folder without permission")
+    def test_folder_without_permission(self):
+        locked = self.tmp / "textures/locked"
+        locked.mkdir(parents=True)
+        for path in (locked.parent / "a.tex", locked / "b.tex"):
+            path.write_bytes(RGBA_TEX)
+        locked.chmod(0o644)  # listed, but nothing in it can be opened
+        self.addCleanup(locked.chmod, 0o755)
+        code, out, err = self.run_split(locked.parent, "-o", self.tmp / "out")
+        self.assertEqual(code, 1)
+        self.assertIn("Extracted 1 of 2 texture(s)", out)
+        self.assertRegex(err, r"^Error during extraction of locked/b.tex: .+\n$")
+        code, out, err = self.run_split(locked / "b.tex", "-o", self.tmp / "out")
+        self.assertEqual((code, out), (1, ""))
+        self.assertRegex(err, r"^Error: .+\n$")
+
+    def interrupted_run(self, stop):
+        """Run main.py on a library, call stop(process) while it is in the second wallpaper, and
+        return (process, rest of stdout, stderr). It can't finish first: nobody reads its output,
+        so it blocks once the pipe is full."""
+        self.wallpaper("111", "First", {"scene.pkg": GOOD_PKG})
+        self.wallpaper("222", "Second", {"scene.pkg": pkg_bytes({f"{i:04}{'x' * 60}.png": b"x" for i in range(3000)})})
+        process = subprocess.Popen(
+            [sys.executable, str(ROOT / "main.py"), str(self.tmp / "library"), "-o", str(self.tmp / "out")],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=ROOT)
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.kill)
+        for line in process.stdout:
+            if "Extracting: 0000" in line:
+                break
+        stop(process)
+        if process.stdout.closed:
+            err = process.stderr.read()  # on Windows communicate() trips over the closed stdout
+            process.wait(timeout=60)
+            return process, "", err
+        return process, *process.communicate(timeout=60)
+
+    def assert_only_the_first_is_there(self):
+        self.assertEqual([p.name for p in (self.tmp / "out").iterdir()], ["First"])
+        self.assertTrue(is_extracted(self.tmp / "library/111/scene.pkg", self.tmp / "out/First", cleanup_non_images=True))
+        self.assertEqual(list(self.tmp.rglob(".wee-*")), [])
+
+    def test_closed_pipe_stops_quietly(self):
+        process, _, err = self.interrupted_run(lambda process: process.stdout.close())
+        self.assertEqual((process.returncode, err), (1, ""))
+        self.assert_only_the_first_is_there()
+
+    @unittest.skipIf(sys.platform == "win32", "Ctrl-C can't be sent to one process there")
+    def test_ctrl_c_stops_without_a_traceback(self):
+        process, _, err = self.interrupted_run(lambda process: process.send_signal(signal.SIGINT))
+        self.assertEqual((process.returncode, err), (130, "Stopped. Wallpapers already extracted were kept.\n"))
+        self.assert_only_the_first_is_there()
 
     def test_list_wallpapers(self):
         with mock.patch.object(steam_finder, "find_workshop_content_dirs", return_value=[]):

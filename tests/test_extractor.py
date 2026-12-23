@@ -978,11 +978,11 @@ class FolderTest(unittest.TestCase):
         self.assertIn('Skipped "Clock": web wallpaper, nothing to extract', result.stdout)
         self.assertIn('Skipped "Visualizer": application wallpaper, nothing to extract', result.stdout)
         self.assertIn("[1/1] Scene", result.stdout)
-        self.assertIn(f"Extracted 1 of 1 wallpaper(s) to: {out} (2 skipped, nothing to extract)", result.stdout)
+        self.assertIn(f"Extracted 1 of 1 wallpaper(s) to: {out} (1 with missing files, 2 skipped)", result.stdout)
 
         result = self.run_cli(web, "-o", out)
         self.assertEqual(result.returncode, 1)
-        self.assertIn('"Clock" can\'t be extracted: web wallpaper', result.stdout)
+        self.assertIn('"Clock" can\'t be extracted: web wallpaper', result.stderr)
 
     def test_cli_loose_textures(self):
         folder = self.tmp / "textures"
@@ -1004,7 +1004,7 @@ class FolderTest(unittest.TestCase):
     def test_cli_missing_input(self):
         result = self.run_cli(self.tmp / "nope")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("does not exist", result.stdout)
+        self.assertIn("does not exist", result.stderr)
 
     def test_exe_without_console_opens_dropped_file_in_window(self):
         # The windowed exe has no stdout: a file dropped on its icon must open the window, not extract silently
@@ -1026,7 +1026,7 @@ class FolderTest(unittest.TestCase):
     def test_cli_empty_input_is_rejected(self):
         result = self.run_cli("")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("cannot be empty", result.stdout)
+        self.assertIn("cannot be empty", result.stderr)
 
     def test_cli_missing_tkinter_shows_helpful_error(self):
         code = (
@@ -1036,8 +1036,8 @@ class FolderTest(unittest.TestCase):
         )
         result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("python3-tk", result.stdout)
-        self.assertIn("--help", result.stdout)
+        self.assertIn("python3-tk", result.stderr)
+        self.assertIn("--help", result.stderr)
 
 
 class SteamFinderTest(unittest.TestCase):
