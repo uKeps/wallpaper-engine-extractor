@@ -683,6 +683,22 @@ class MainWindowTests(unittest.TestCase):
             gui.main()
         app_class.return_value.check_for_update.assert_called_once_with()
 
+    def test_changing_settings_after_failure_resets_status(self):
+        self._use_output()
+        cut = self._make_wp("201", "Cut Off", CUT_PKG)
+        self._run(cut)
+        self.assertTrue(self.app.status_label["text"].startswith("Failed:"))
+        self.assertTrue(self.app.log_visible)
+        self.app.output_path_var.set(str(self.tmp / "other_out"))
+        self.assertIn("Ready", self.app.status_label["text"])
+        self.assertFalse(self.app.log_visible)
+
+        self._run(cut, self._make_wp("202", "Cut Too", CUT_PKG))
+        self.assertIn("2 failed", self.app.batch_status["text"])
+        self.app.cleanup_non_images_var.set(False)
+        self.assertIn("Ready", self.app.batch_status["text"])
+        self.assertEqual(self._statuses(), ["Ready", "Ready"])
+
 
 class WallpaperBrowserDialogTests(unittest.TestCase):
     def setUp(self):
@@ -1035,6 +1051,17 @@ class WallpaperBrowserDialogTests(unittest.TestCase):
             wallpaper_browser._browser_worker(requests, results, wallpaper_browser.threading.Event(), (96, 54))
         sent = [results.get_nowait() for _ in range(results.qsize())]
         self.assertEqual([r[:2] for r in sent], [("wallpapers", []), ("thumbnail", 0), ("thumbnail", 99)])
+
+    def test_worker_skips_superseded_queued_batches(self):
+        requests, results = wallpaper_browser.queue.SimpleQueue(), wallpaper_browser.queue.SimpleQueue()
+        requests.put([(1, self.wps[0]), (2, self.wps[0])])
+        requests.put([(3, self.wps[0]), (4, self.wps[0])])
+        requests.put([(5, self.wps[0])])
+        with mock.patch.object(wallpaper_browser, "find_installed_wallpapers", return_value=[]), \
+                mock.patch.object(wallpaper_browser, "_load_thumbnail", side_effect=lambda _w, _s: requests.put(None)):
+            wallpaper_browser._browser_worker(requests, results, wallpaper_browser.threading.Event(), (96, 54))
+        sent = [results.get_nowait() for _ in range(results.qsize())]
+        self.assertEqual([r[:2] for r in sent], [("wallpapers", []), ("thumbnail", 5)])
 
     @unittest.skipUnless(wallpaper_browser.HAS_PILLOW, "needs Pillow")
     def test_oversized_previews_are_not_decoded(self):

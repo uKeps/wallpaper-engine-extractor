@@ -313,7 +313,10 @@ class VideoTest(TempDirCase):
         copied = extract_video_file(video, self.tmp / "out" / "deep", log_callback=logs.append)
         self.assertEqual(copied, self.tmp / "out/deep/clip.mp4")
         self.assertEqual(copied.read_bytes(), MP4_BYTES)
-        self.assertEqual(logs, ["Copying video wallpaper: clip.mp4..."])
+        self.assertEqual(
+            logs,
+            ["Copying video wallpaper: clip.mp4...", f"Saved 1 file(s) to {self.tmp / 'out' / 'deep'}"],
+        )
 
     def test_same_folder_does_not_copy_the_file_onto_itself(self):
         video = self.tmp / "clip.mp4"

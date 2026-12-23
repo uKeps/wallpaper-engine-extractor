@@ -55,5 +55,7 @@ def extract_video_file(video_path: Path, output_dir: Path | None = None, log_cal
         clashes = find_clashes(dest, [name], video_path)
         if clashes:
             raise ValueError(f"Can't save {name}: {clashes[name]}")
+        # Logged before the move: after it, a log_callback that raises could no longer undo the copy
+        log(f"Saved 1 file(s) to {output_dir}")
         publish(stage, dest, [name], {**marker, "complete": True})
     return output_dir / name

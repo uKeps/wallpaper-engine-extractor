@@ -485,6 +485,42 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(len(problems), 3)
         self.assertEqual(self.marker()["files"], ["a.png"])
 
+    def test_reserved_windows_device_names_are_skipped(self):
+        resolved = []
+        real_resolve = Path.resolve
+
+        def track_resolve(path, *args, **kwargs):
+            resolved.append(path.name.casefold())
+            return real_resolve(path, *args, **kwargs)
+
+        problems = []
+        with mock.patch.object(Path, "resolve", track_resolve):
+            paths = self.extract(
+                {"NUL": b"x", "CON.tex": RGBA_TEX, "materials/AUX.png": b"x", "COM1/bg.png": b"x", "a.png": b"x"},
+                problems=problems,
+            )
+        self.assertEqual([p.name for p in paths], ["a.png"])
+        self.assertEqual(len(problems), 4)
+        self.assertTrue(all("reserved" in p for p in problems), problems)
+        self.assertFalse({"nul", "con.tex", "aux.png", "bg.png"} & set(resolved))
+
+    def test_failed_publish_preserves_existing_marker(self):
+        self.extract({"a.png": b"a"})
+        before = self.marker()
+        self.assertTrue(is_extracted(self.pkg, self.out))
+        real_replace = os.replace
+
+        def deny_files(source, target):
+            if Path(target).name == "a.png":
+                raise PermissionError(errno.EACCES, "Permission denied", str(target))
+            return real_replace(source, target)
+
+        with mock.patch.object(extractor.os, "replace", deny_files), mock.patch.object(extractor.time, "sleep"), \
+                self.assertRaisesRegex(ValueError, "Couldn't save any file"):
+            self.extract()
+        self.assertEqual(self.marker(), before)
+        self.assertTrue(is_extracted(self.pkg, self.out))
+
     def test_is_extracted(self):
         good = {"a.tex": RGBA_TEX, "b.json": b"{}"}
         self.assertFalse(is_extracted(self.pkg, self.out))
@@ -686,6 +722,26 @@ class SceneComposeTest(unittest.TestCase):
             "objects": [],
         }))
         self.assertIsNone(compose_scene_image(huge_root, {}, huge_root / "out.png"))
+
+        # Layer dimensions that overflow float to infinity must not raise OverflowError
+        inf_root = self.tmp / "inf"
+        (inf_root / "materials").mkdir(parents=True)
+        (inf_root / "models").mkdir()
+        from PIL import Image
+        bg_png = inf_root / "materials/bg.png"
+        Image.new("RGBA", (16, 16), (255, 0, 0, 255)).save(bg_png)
+        bg_tex = inf_root / "materials/bg.tex"
+        bg_tex.write_bytes(b"")
+        (inf_root / "models/bg.json").write_text(json.dumps({"material": "materials/bg.json"}))
+        (inf_root / "materials/bg.json").write_text(json.dumps({"passes": [{"textures": ["bg"]}]}))
+        (inf_root / "scene.json").write_text(json.dumps({
+            "general": {"orthogonalprojection": {"width": 64, "height": 64}},
+            "objects": [
+                {"id": 1, "image": "models/bg.json", "size": "1e308 1e308", "scale": "10 10"},
+                {"id": 2, "image": "models/bg.json", "size": "16 16", "scale": "1 1"},
+            ],
+        }))
+        self.assertIsNone(compose_scene_image(inf_root, {bg_tex: [bg_png]}, inf_root / "out.png"))
 
     def test_scenes_too_big_to_compose_fall_back_to_the_main_image(self):
         def layer(i, **extra):
@@ -922,6 +978,20 @@ class FolderTest(unittest.TestCase):
         (self.tmp / "taken/clip.mp4").mkdir(parents=True)
         with self.assertRaisesRegex(ValueError, "in the way"):
             extract_video_file(video, self.tmp / "taken", log_callback=logs.append)
+
+        # Cancelling via log_callback after copy2 finishes must discard the staged copy before publish
+        cancelled_out = self.tmp / "cancelled_video"
+        seen = []
+
+        def cancel_before_publish(msg):
+            seen.append(msg)
+            if len(seen) >= 2:
+                raise SystemExit
+
+        with self.assertRaises(SystemExit):
+            extract_video_file(video, cancelled_out, log_callback=cancel_before_publish)
+        self.assertFalse(cancelled_out.exists())
+        self.assertFalse(any(p.name.startswith(".wee-") for p in self.tmp.iterdir()))
 
     def run_cli(self, *args):
         return subprocess.run([sys.executable, str(ROOT / "main.py"), *map(str, args)],

@@ -86,12 +86,15 @@ def _browser_worker(requests: queue.SimpleQueue, results: queue.SimpleQueue, can
     del wallpapers
     pending = []
     while True:
-        try:
-            pending = requests.get(block=not pending)
-        except queue.Empty:
-            pass
-        if pending is None or cancelled.is_set():
-            return
+        if not pending:
+            pending = requests.get()
+        while True:
+            if pending is None or cancelled.is_set():
+                return
+            try:
+                pending = requests.get_nowait()
+            except queue.Empty:
+                break
         if pending:
             idx, wp = pending.pop(0)
             results.put(("thumbnail", idx, _load_thumbnail(wp, size)))

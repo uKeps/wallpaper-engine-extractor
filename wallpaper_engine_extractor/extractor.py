@@ -455,8 +455,11 @@ def compose_scene_image(root: Path, textures: dict[Path, list[Path]], output_pat
         size = _vec(obj.get("size"), 2)
         base_w = size[0] if (size and size[0] > 0) else float(source_w)
         base_h = size[1] if (size and size[1] > 0) else float(source_h)
-        tw = max(1, round(abs(base_w * wsx)))
-        th = max(1, round(abs(base_h * wsy)))
+        raw_w, raw_h = abs(base_w * wsx), abs(base_h * wsy)
+        if not (math.isfinite(raw_w) and math.isfinite(raw_h)) or raw_w > MAX_COMPOSE_DIM or raw_h > MAX_COMPOSE_DIM:
+            continue
+        tw = max(1, round(raw_w))
+        th = max(1, round(raw_h))
         c_ang, s_ang = (math.cos(wrz), math.sin(wrz)) if abs(wrz) > 1e-4 else (1.0, 0.0)
         rot_w = abs(tw * c_ang) + abs(th * s_ang)
         rot_h = abs(tw * s_ang) + abs(th * c_ang)
@@ -661,19 +664,26 @@ def publish(stage: Path, dest: Path, files: list[str], marker: dict) -> dict[str
     A new dest appears all at once. In an existing one the files are replaced one by one and nothing
     else is touched. Returns {file: reason} for the ones that couldn't be moved; raises if none could.
     """
-    def save_marker(folder: Path, **changes):
+    def write_marker_bytes(raw: bytes, folder: Path):
         staged = stage / MARKER_NAME
-        staged.write_text(json.dumps({**marker, "files": files, **changes}), encoding="utf-8")
+        staged.write_bytes(raw)
         if sys.platform == "win32":
             # Explorer shows dot files: hidden, the marker doesn't sit among the user's images
             ctypes.windll.kernel32.SetFileAttributesW(str(staged), 2)  # FILE_ATTRIBUTE_HIDDEN
         if folder != stage:
             _move(staged, folder / MARKER_NAME)
 
+    def save_marker(folder: Path, **changes):
+        write_marker_bytes(json.dumps({**marker, "files": files, **changes}).encode("utf-8"), folder)
+
     if not dest.is_dir():
         save_marker(stage)
         _move(stage, dest)
         return {}
+
+    previous_marker = None
+    with contextlib.suppress(OSError):
+        previous_marker = (dest / MARKER_NAME).read_bytes()
 
     # Incomplete until every file is in place, so an interruption can't pass for a finished extraction
     save_marker(dest, files=[], complete=False)
@@ -690,6 +700,12 @@ def publish(stage: Path, dest: Path, files: list[str], marker: dict) -> dict[str
             if isinstance(e, PermissionError):
                 attempts = 1  # waiting again for each of the other files could take minutes
     if failures and len(failures) == len(files):
+        # Nothing in dest was replaced, so leave its previous marker state untouched
+        with contextlib.suppress(OSError):
+            if previous_marker is not None:
+                write_marker_bytes(previous_marker, dest)
+            else:
+                (dest / MARKER_NAME).unlink(missing_ok=True)
         raise ValueError(f"Couldn't save any file to {dest}: {next(iter(failures.values()))}")
     save_marker(dest, files=[rel for rel in files if rel not in failures],
                 complete=marker["complete"] and not failures)
@@ -877,10 +893,16 @@ def extract_package(
             pkg_size = os.fstat(pkg_file.fileno()).st_size
             written = 0
             for i, entry in enumerate(info.files):
+                reserved = False
                 try:
                     file_path = _inside(stage, entry.name)
-                    depth = len(file_path.relative_to(stage).parts)
-                    if depth <= MAX_FOLDER_DEPTH + 1:
+                    rel_parts = file_path.relative_to(stage).parts
+                    depth = len(rel_parts)
+                    reserved = bool(rel_parts) and (
+                        rel_parts[0].casefold().startswith((MARKER_NAME, TEMP_PREFIX))
+                        or any(part.partition(".")[0].rstrip(" ").upper() in WINDOWS_RESERVED_NAMES for part in rel_parts)
+                    )
+                    if depth <= MAX_FOLDER_DEPTH + 1 and not reserved:
                         # resolve() only once the name stays inside: on Windows it opens the path (see _inside)
                         file_path = file_path.resolve()
                 except ValueError:
@@ -897,7 +919,7 @@ def extract_package(
                 reason = None
                 if depth > MAX_FOLDER_DEPTH + 1:
                     reason = "too many nested folders"
-                elif file_path.relative_to(stage).parts[0].casefold().startswith((MARKER_NAME, TEMP_PREFIX)):
+                elif reserved:
                     reason = "this name is reserved"
                 elif written + entry.length > pkg_size:
                     # Entries that share the same bytes: a tiny package could fill the disk

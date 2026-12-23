@@ -429,6 +429,7 @@ class App(*_APP_BASES):
         self.extracting = None  # input string (single) or tuple[Path, ...] (batch) of current/last run
         self.result_dir = None
         self._syncing_var = False
+        self._has_result = False
         self._run_completed = False
         self._skip_notice = ""
         self._single_detail_raw = ""
@@ -511,7 +512,7 @@ class App(*_APP_BASES):
             self.log_text.yview_scroll(units, "units")
 
     def _on_setting_changed(self, *_):
-        if self.is_running or not self.result_dir or not self.input_paths:
+        if self.is_running or not self._has_result or not self.input_paths:
             return
         self._reset_results()
         self.show_input()
@@ -520,6 +521,7 @@ class App(*_APP_BASES):
         """Forget how the last run went: every queued wallpaper is "Ready" again."""
         self._item_status.clear()
         self._batch_result = None
+        self._has_result = False
         self._run_completed = False
         self.result_dir = None
         self.batch_canvas.yview_moveto(0)
@@ -1226,9 +1228,7 @@ class App(*_APP_BASES):
             return paths
         if suffix in SUPPORTED_VIDEO_EXTENSIONS:
             self.log_message(f"Processing video wallpaper {input_path.name}...")
-            paths = [extract_video_file(input_path, output_path, log_callback=self.log_message)]
-            self.log_message(f"Saved {len(paths)} file(s) to {output_path}")
-            return paths
+            return [extract_video_file(input_path, output_path, log_callback=self.log_message)]
         raise ValueError("Unsupported file format")
 
     def _attempt(self, input_path: Path, output_path: Path, cleanup: bool) -> tuple[list[Path] | None, str | None]:
@@ -1392,6 +1392,7 @@ class App(*_APP_BASES):
         if self.input_path_var.get().strip() != self.extracting:
             self.show_input()  # another wallpaper was picked meanwhile: this result isn't about it
             return
+        self._has_result = True
         self.btn_details.pack(side="left")
         text, color = _outcome_status(paths, note if paths or note else "see the log")
         self._set_single_status(f"{'Saved ' if paths else ''}{text}", color, alone=color != ACCENT_COLOR)
@@ -1431,6 +1432,7 @@ class App(*_APP_BASES):
         if tuple(self.input_paths) != run_key:
             self.show_input()
             return
+        self._has_result = True
         self._item_status = dict.fromkeys(run_key, ("Cancelled", TEXT_MUTED))
         self._item_status.update((path, _outcome_status(paths, note)) for path, paths, note in outcomes)
         self._batch_result = output_root, outcomes
