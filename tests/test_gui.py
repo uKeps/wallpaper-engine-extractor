@@ -1008,7 +1008,7 @@ class WallpaperBrowserDialogTests(unittest.TestCase):
             with mock.patch.object(wallpaper_browser, "find_installed_wallpapers", scan):
                 dialog = wallpaper_browser.WallpaperBrowserDialog(self.root)
                 dialog.withdraw()
-                self._run_until(dialog, lambda: check(dialog))
+                self._run_until(dialog, lambda d=dialog, fn=check: fn(d))
                 dialog.destroy()
 
     @unittest.skipUnless(wallpaper_browser.HAS_PILLOW, "needs Pillow")
@@ -1041,7 +1041,7 @@ class WallpaperBrowserDialogTests(unittest.TestCase):
 
     def test_worker_drops_requests_for_rows_that_left_the_view(self):
         requests, results = wallpaper_browser.queue.SimpleQueue(), wallpaper_browser.queue.SimpleQueue()
-        batches = [[(i, self.wps[0]) for i in range(0, 50)], [(99, self.wps[0])], None]
+        batches = [[(i, self.wps[0]) for i in range(50)], [(99, self.wps[0])], None]
 
         def load(_wp, _size):
             requests.put(batches.pop(0))  # the user scrolls while a preview is being decoded
