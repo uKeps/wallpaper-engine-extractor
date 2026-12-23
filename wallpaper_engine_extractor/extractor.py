@@ -932,7 +932,8 @@ def extract_package(
                     log(message)
 
         # Combine lists
-        all_paths = list(dict.fromkeys(extracted_paths + converted_image_paths))
+        # A texture that fails halfway takes along a file of the package that it had overwritten
+        all_paths = [p for p in dict.fromkeys(extracted_paths + converted_image_paths) if p.is_file()]
 
         # A ready-to-use image at the top of the folder, built before cleanup deletes scene.json:
         # compose multi-layer 2D scenes when possible, else copy the main background texture.
