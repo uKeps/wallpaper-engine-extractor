@@ -774,27 +774,37 @@ def plan_outputs(inputs: list[Path], output_root: Path) -> list[tuple[Path, Path
     The folder is the wallpaper's title, else "title (its folder)", else "title (2)" and so on. A name
     is taken when another input of this call has it (in any case), or when that folder already exists
     with something else in it. A wallpaper extracted before gets its own folder back. Loose .tex files
-    leave no marker, so for them only the other inputs of the call count.
+    leave no marker, so for them only the other inputs of the call and the folders with one count.
     """
+    output_root = Path(output_root)
     used: set[str] = set()
-    jobs: list[tuple[Path, Path]] = []
+    wanted = []
     for input_path in map(Path, inputs):
         key = None if input_path.suffix.lower() == ".tex" else wallpaper_key(input_path)
         base = wallpaper_output_name(input_path)
         tag = (input_path if input_path.is_dir() else input_path.parent).name
+        tagged = [_short_component(f"{base} ({tag})")] if tag and tag.casefold() != base.casefold() else []
+        wanted.append((input_path, key, [base, *tagged]))
 
-        def is_available(name: str) -> bool:
-            return name.casefold() not in used and (key is None or _is_free(Path(output_root) / name, key))
+    # The folders that already have an owner are given back first, so a new wallpaper can't take one
+    names: dict[int, str] = {}
+    for i, (_path, key, options) in enumerate(wanted):
+        own = next((n for n in options if key and n.casefold() not in used and output_owner(output_root / n) == key), None)
+        if own:
+            names[i] = own
+            used.add(own.casefold())
 
-        names = itertools.chain(
-            [base],
-            [_short_component(f"{base} ({tag})")] if tag and tag.casefold() != base.casefold() else [],
-            (f"{base} ({n})" for n in itertools.count(2)),
-        )
-        name = next(n for n in names if is_available(n))
-        used.add(name.casefold())
-        jobs.append((input_path, Path(output_root) / name))
-    return jobs
+    def is_available(name: str, key: str | None) -> bool:
+        if name.casefold() in used:
+            return False
+        return output_owner(output_root / name) is None if key is None else _is_free(output_root / name, key)
+
+    for i, (_path, key, options) in enumerate(wanted):
+        if i not in names:
+            numbered = (f"{options[0]} ({n})" for n in itertools.count(2))
+            names[i] = next(n for n in itertools.chain(options, numbered) if is_available(n, key))
+            used.add(names[i].casefold())
+    return [(path, output_root / names[i]) for i, (path, _key, _options) in enumerate(wanted)]
 
 
 def extract_package(

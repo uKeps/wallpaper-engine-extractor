@@ -856,6 +856,13 @@ class FolderTest(unittest.TestCase):
         self.assertEqual(output_owner(out / "Rain"), "777")
         self.assertEqual(plan_outputs([first, second, third], out)[2][1].name, "rain (888)")
 
+        # A new wallpaper listed first can't take a folder that has an owner, whatever its case
+        self.assertEqual([t.name for _, t in plan_outputs([third, second, first], out)],
+                         ["rain (888)", "Rain", "Rain (555)"])
+        texture = self.tmp / "Rain.tex"
+        texture.write_bytes(RGBA_TEX)
+        self.assertNotEqual(plan_outputs([texture], out)[0][1].name, "Rain")  # nor can a loose texture
+
         (out / "Rain" / MARKER_NAME).unlink()  # made by an older version, or the user's own folder
         self.assertEqual(plan_outputs([second], out)[0][1].name, "Rain (777)")
         (out / "Rain (777)").mkdir()
