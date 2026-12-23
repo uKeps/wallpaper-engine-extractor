@@ -2,8 +2,10 @@
 
 import gc
 import json
+import os
 import sys
 import tempfile
+import threading
 import time
 import tkinter as tk
 import types
@@ -22,6 +24,8 @@ from wallpaper_engine_extractor.steam_finder import WallpaperInfo  # noqa: E402
 
 RGBA_TEX = tex_bytes(size=(2, 2), images=[[mip(2, 2, b"\x10\x20\x30\xff" * 4)]])
 VALID_PKG = pkg_bytes({"scene.json": b"{}", "materials/bg.tex": RGBA_TEX})
+CUT_PKG = VALID_PKG[:-10]
+PARTIAL_PKG = pkg_bytes({"scene.json": b"{}", "materials/bg.tex": RGBA_TEX, "materials/bad.tex": b"garbage"})
 
 
 class DropDataParsingTests(unittest.TestCase):
@@ -118,8 +122,8 @@ class OpenFolderCommandTests(unittest.TestCase):
             self.assertEqual(gui._open_folder_command(target), ["open", resolved])
 
 
-class ResolveAndPlanTests(unittest.TestCase):
-    """Pure tests (no display required) for multi-input resolution and duplicate-title disambiguation."""
+class ResolveInputTests(unittest.TestCase):
+    """Pure tests (no display required) for multi-input resolution."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -151,32 +155,25 @@ class ResolveAndPlanTests(unittest.TestCase):
         self.assertEqual(parent_valid, [wp1 / "scene.pkg", wp2 / "scene.pkg"])
         self.assertEqual(len(parent_skipped), 1)
 
-    def test_plan_batch_outputs_disambiguates_duplicate_titles_case_insensitively(self):
-        wp1 = self._make_wallpaper("101", "Night Sky")
-        wp2 = self._make_wallpaper("102", "night sky")
-        wp3 = self._make_wallpaper("103", "Night Sky")
-        out_root = self.root / "out"
+    def test_mpkg_files_and_wallpapers_are_accepted(self):
+        folder = self._make_wallpaper("101", "Phone", with_pkg=False)
+        for path in (folder / "scene.mpkg", self.root / "loose.MPKG"):
+            path.write_bytes(VALID_PKG)
+        valid, skipped = gui.resolve_input_paths([folder, self.root / "loose.MPKG", self.root / "notes.txt"])
+        self.assertEqual(valid, [folder / "scene.mpkg", self.root / "loose.MPKG"])
+        self.assertIn(".mpkg", skipped[0][1])
 
-        jobs = gui.plan_batch_outputs([wp1 / "scene.pkg", wp2 / "scene.pkg", wp3 / "scene.pkg"], out_root)
-        names = [out.name for _inp, out in jobs]
-        self.assertEqual(names, ["Night Sky", "night sky (102)", "Night Sky (103)"])
-        self.assertEqual(len({n.casefold() for n in names}), 3)
-
-    def test_plan_batch_outputs_falls_back_to_numeric_suffix_when_parent_also_collides(self):
-        a = self.root / "same" / "a" / "same" / "scene.pkg"
-        b = self.root / "same" / "b" / "same" / "scene.pkg"
-        a.parent.mkdir(parents=True)
-        b.parent.mkdir(parents=True)
-        a.write_bytes(b"")
-        b.write_bytes(b"")
-        jobs = gui.plan_batch_outputs([a, b], self.root / "out")
-        self.assertEqual([out.name for _inp, out in jobs], ["scene", "scene (same)"])
-
-        c = self.root / "same" / "c" / "same" / "scene.pkg"
-        c.parent.mkdir(parents=True)
-        c.write_bytes(b"")
-        jobs3 = gui.plan_batch_outputs([a, b, c], self.root / "out")
-        self.assertEqual([out.name for _inp, out in jobs3], ["scene", "scene (same)", "scene (2)"])
+    @unittest.skipIf(sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0, "needs POSIX permissions")
+    def test_an_unreadable_folder_does_not_lose_the_others(self):
+        good = self._make_wallpaper("101", "Rain")
+        for mode in (0o000, 0o400):
+            with self.subTest(mode=oct(mode)):
+                locked = self._make_wallpaper(f"9{mode}", "Locked")
+                locked.chmod(mode)
+                self.addCleanup(locked.chmod, 0o700)
+                valid, skipped = gui.resolve_input_paths([locked, locked / "preview.jpg", good])
+                self.assertEqual(valid, [good / "scene.pkg"])
+                self.assertEqual([path for path, _reason in skipped], [locked, locked / "preview.jpg"])
 
 
 class MainWindowTests(unittest.TestCase):
@@ -204,6 +201,45 @@ class MainWindowTests(unittest.TestCase):
         if pkg_data is not None:
             (folder / "scene.pkg").write_bytes(pkg_data)
         return folder
+
+    def _run(self, *inputs):
+        """Queue the inputs if any, press Extract and wait for the thread, as the window does."""
+        if inputs:
+            self.app.clear_inputs()
+            self.app.add_inputs(inputs)
+        self.app.btn_run.command()
+        self._wait(lambda: not self.app.is_running)
+
+    def _wait(self, condition, timeout=20):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "the window never got there")
+            self.app.update()
+            time.sleep(0.005)
+
+    def _use_output(self) -> Path:
+        out = self.tmp / "out"
+        self.app.output_path_var.set(str(out))
+        return out
+
+    def _row_texts(self):
+        """[(title, status), ...] of the queue rows drawn now."""
+        canvas = self.app.batch_canvas
+        texts = [canvas.itemcget(i, "text") for i in canvas.find_all()]
+        return list(zip(texts[0::3], texts[1::3]))
+
+    def _statuses(self):
+        return [self.app._item_status.get(p, ("Ready",))[0] for p in self.app.input_paths]
+
+    def _click_remove(self, pos, release_pos=None, dy=0):
+        """Press and release the "x" of a queue row, which must be in view."""
+        app = self.app
+
+        def event(pos):
+            y = int(pos * app._row_pitch - app.batch_canvas.canvasy(0)) + 5
+            return types.SimpleNamespace(x=app._batch_width() - 5, y=y + dy)
+        app._on_batch_press(event(pos))
+        app._on_batch_release(event(pos if release_pos is None else release_pos))
 
     def test_extract_is_enabled_only_once_a_wallpaper_is_picked(self):
         self.assertEqual(self.app.btn_run.variant, "disabled")
@@ -267,10 +303,9 @@ class MainWindowTests(unittest.TestCase):
         self.app.output_path_var.set(str(out_root))
         self.app.add_inputs([self.folder, dup, bad])
 
-        jobs = gui.plan_batch_outputs(self.app.input_paths, out_root)
         run_key = tuple(self.app.input_paths)
         self.app.extracting = run_key
-        self.app.run_batch_extraction(run_key, out_root, jobs, cleanup=True)
+        self.app.run_batch_extraction(run_key, out_root, cleanup=True)
         self.app.update()
 
         self.assertTrue((out_root / "Night Sky").is_dir())
@@ -286,10 +321,9 @@ class MainWindowTests(unittest.TestCase):
         # A clean completed batch replaces the queue on next add, and resets when output dir changes
         self.app.clear_inputs()
         self.app.add_inputs([self.folder, dup])
-        clean_jobs = gui.plan_batch_outputs(self.app.input_paths, out_root)
         clean_key = tuple(self.app.input_paths)
         self.app.extracting = clean_key
-        self.app.run_batch_extraction(clean_key, out_root, clean_jobs, cleanup=True)
+        self.app.run_batch_extraction(clean_key, out_root, cleanup=True)
         self.app.update()
         self.assertTrue(self.app._run_completed)
         self.assertEqual(self.app.btn_run.variant, "secondary")
@@ -309,22 +343,291 @@ class MainWindowTests(unittest.TestCase):
         self.app.add_inputs([fresh])
         self.assertEqual(self.app.input_paths, [fresh / "scene.pkg"])
 
+    def test_rows_say_why_a_wallpaper_failed(self):
+        out = self._use_output()
+        self._run(
+            self.folder,
+            self._make_wp("201", "Cut Off", CUT_PKG),
+            self._make_wp("202", "Bad Texture", pkg_bytes({"scene.json": b"{}", "materials/bg.tex": b"garbage"})),
+            self._make_wp("203", "Only JSON", pkg_bytes({"scene.json": b"{}"})),
+            self._make_wp("204", "Partial", PARTIAL_PKG),
+        )
+        ok, cut, bad, empty, partial = self._statuses()
+        self.assertRegex(ok, r"^\d files?$")
+        self.assertRegex(cut, "^Failed: .*cut off")
+        self.assertRegex(bad, "^Failed: Couldn't decode any image")
+        self.assertRegex(empty, "^Nothing to extract")
+        self.assertRegex(partial, r"^\d files?, 1 problem: materials/bad.tex: ")
+        self.assertEqual(
+            [self.app._item_status[p][1] for p in self.app.input_paths],
+            [gui.ACCENT_COLOR, gui.ERROR_COLOR, gui.ERROR_COLOR, gui.WARNING_COLOR, gui.WARNING_COLOR],
+        )
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["Night Sky", "Partial"])
+        self.assertIn("2/5 extracted, 2 failed", self.app.batch_status["text"])
+        self.assertTrue(self.app.log_visible)
+
+        # The end of the log, which is what shows when it opens, holds the full reasons
+        log = self.app.log_text.get("1.0", "end").strip().splitlines()
+        self.assertIn("Finished with errors. Extracted 2 of 5", log[-5])
+        self.assertEqual(log[-4], f"- Cut Off: {cut.removeprefix('Failed: ')}")
+        self.assertTrue(log[-1].startswith("- Partial: 1 problem: materials/bad.tex"))
+
+        # The rows on screen show it, cut to the width of the queue
+        self.app._scroll_row_into_view(1)
+        shown = dict(self._row_texts())
+        self.assertTrue(shown["Cut Off"].startswith("Failed: Not a Wallpaper"))
+        for _title, status in shown.items():
+            self.assertLessEqual(self.app._row_status_font.measure(status), self.app._batch_width())
+
+    def test_removing_a_row_keeps_the_results_of_the_others(self):
+        out = self._use_output()
+        cut, empty = self._make_wp("201", "Cut Off", CUT_PKG), self._make_wp("203", "Only JSON", pkg_bytes({"a.json": b""}))
+        self._run(self.folder, cut, empty)
+        before = self._statuses()
+        self._click_remove(1, release_pos=0)  # let go on another row's "x"
+        self._click_remove(1, dy=self.app._row_status_y)  # the status line under it
+        self.assertEqual(len(self.app.input_paths), 3)
+        self._click_remove(2)
+        self.assertEqual(self._statuses(), before[:2])
+        self.assertIn("1/2 extracted, 1 failed", self.app.batch_status["text"])
+        self.assertEqual((self.app.result_dir, self.app.btn_run.text), (out, "Extract 2"))
+        self.assertTrue(self.app.btn_open.winfo_manager() and self.app.log_visible)
+
+        self._click_remove(0)  # one left: its card says what the row said
+        self.assertEqual(self.app.input_title["text"], "Cut Off")
+        self.assertTrue(self.app.status_label["text"].startswith("Failed: Not a"))
+        self.assertEqual(self.app.btn_open.winfo_manager(), "")
+        self.assertEqual((self.app.btn_run.text, self.app.btn_run.variant), ("Extract", "primary"))
+
+    def test_the_single_card_says_why_it_failed_without_reaching_the_remove_button(self):
+        self._use_output()
+        for pkg, status, color in (
+            (CUT_PKG, "Failed: Not a", gui.ERROR_COLOR),
+            (pkg_bytes({"scene.json": b"{}"}), "Nothing to extract", gui.WARNING_COLOR),
+            (PARTIAL_PKG, "Saved ", gui.WARNING_COLOR),
+        ):
+            with self.subTest(status):
+                self._run(self._make_wp("201", "Trouble", pkg))
+                label = self.app.status_label
+                self.assertTrue(label["text"].startswith(status), label["text"])
+                self.assertEqual((label["fg"], self.app.input_detail["text"]), (color, ""))
+                self.assertLessEqual(label.winfo_reqwidth(), self.app._single_text_width)
+                self.assertTrue(self.app.log_visible)
+                self.assertEqual(bool(self.app.btn_open.winfo_manager()), pkg is PARTIAL_PKG)
+
+    def test_enter_does_what_the_primary_button_says(self):
+        self._use_output()
+        cut = self._make_wp("201", "Cut Off", CUT_PKG)
+        self._run(self.folder, cut)
+        with mock.patch.object(gui, "open_folder") as open_folder, \
+                mock.patch.object(self.app, "start_extraction") as start:
+            self.app._on_return()
+            open_folder.assert_called_once_with(self.app.result_dir)
+            start.assert_not_called()
+
+            # A new output folder makes that result old: back to extracting
+            self.app.output_path_var.set(str(self.tmp / "elsewhere"))
+            self.app._on_return()
+            start.assert_called_once_with()
+            self.assertEqual(open_folder.call_count, 1)
+
+        self._run(cut, self._make_wp("202", "Cut Too", CUT_PKG))  # nothing to open
+        with mock.patch.object(gui, "open_folder") as open_folder, \
+                mock.patch.object(self.app, "start_extraction") as start:
+            self.app._on_return()
+        start.assert_called_once_with()
+        open_folder.assert_not_called()
+        self.app.clear_inputs()
+        with mock.patch.object(self.app, "start_extraction") as start:
+            self.app._on_return()
+        start.assert_not_called()
+
+    def _pause_worker(self, text, occurrence=1):
+        """Make the extraction thread wait at the nth log message containing text: (reached, resume)."""
+        reached, resume = threading.Event(), threading.Event()
+        log_message, seen = self.app.log_message, []
+
+        def paused(message):
+            log_message(message)
+            if text in message:
+                seen.append(message)
+                if len(seen) == occurrence:
+                    reached.set()
+                    resume.wait(20)
+        self.app.log_message = paused
+        self.addCleanup(resume.set)
+        return reached, resume
+
+    def test_closing_mid_run_discards_only_the_wallpaper_in_progress(self):
+        out = self._use_output()
+        self.app.add_inputs([self.folder, self._make_wp("201", "Second"), self._make_wp("202", "Third")])
+        reached, resume = self._pause_worker("[2/2] Extracting", occurrence=2)  # halfway through "Second"
+        self.app.start_extraction()
+        self._wait(reached.is_set)
+        self.assertTrue(any(p.name.startswith(".wee-") for p in out.iterdir()))
+
+        with mock.patch.object(gui.messagebox, "askyesno", return_value=False):
+            self.app._on_close()
+        self.assertFalse(self.app._closing.is_set())
+        worker = self.app._worker
+        with mock.patch.object(gui.messagebox, "askyesno", return_value=True) as ask, \
+                mock.patch.object(self.app, "destroy") as destroy:
+            self.app._on_close()
+            self.app._on_close()
+            ask.assert_called_once()
+            self.app.update()
+            destroy.assert_not_called()  # it waits for the thread, without blocking the window's thread
+            resume.set()
+            self._wait(lambda: destroy.called)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual([p.name for p in out.iterdir()], ["Night Sky"])
+
+    def test_closing_does_not_wait_forever_nor_when_nothing_runs(self):
+        with mock.patch.object(self.app, "destroy") as destroy, mock.patch.object(gui.messagebox, "askyesno") as ask:
+            self.app._on_close()
+            destroy.assert_called_once_with()
+            ask.assert_not_called()
+            self.app._worker = mock.Mock(is_alive=lambda: True)
+            self.app._destroy_when_stopped(time.monotonic() - 1)
+            self.assertEqual(destroy.call_count, 2)
+
+    def test_same_title_extracted_one_at_a_time_gets_two_folders(self):
+        out = self._use_output()
+        twin = self._make_wp("456", "Night Sky", pkg_bytes({"scene.json": b"{}", "materials/city.tex": RGBA_TEX}))
+        for folder in (self.folder, twin, self.folder):  # the third time it goes back to its own folder
+            self._run(folder)
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["Night Sky", "Night Sky (456)"])
+        self.assertFalse(list((out / "Night Sky").rglob("city.*")))
+        self.assertFalse(list((out / "Night Sky (456)").rglob("bg.*")))
+
+    def test_second_batch_run_skips_what_is_already_extracted(self):
+        out = self._use_output()
+        second = self._make_wp("456", "Midnight Wave")
+        self._run(self.folder, second)
+        self.assertRegex(self.app.batch_status["text"], r"Saved \d files$")
+        with mock.patch.object(self.app, "_extract_one") as extract_one:
+            self._run()
+            extract_one.assert_not_called()
+        self.assertEqual(self._statuses(), ["Already extracted"] * 2)
+        self.assertIn("All already extracted", self.app.batch_status["text"])
+        self.assertEqual(self.app.result_dir, out)
+        self.assertTrue(self.app.btn_open.winfo_manager())
+        self.assertFalse(self.app.log_visible)
+        self.assertIn("Done! Extracted 0 of 2", self.app.log_text.get("1.0", "end"))
+
+        # Only the new one is extracted; other options make them all stale; a single one is always redone
+        self._run(self.folder, second, self._make_wp("789", "Dawn"))
+        self.assertIn(", 2 already extracted", self.app.batch_status["text"])
+        self.app.cleanup_non_images_var.set(False)
+        self._run()
+        self.assertNotIn("Already extracted", self._statuses())
+        self._run(self.folder)
+        self.assertIn("Saved", self.app.status_label["text"])
+
+    def test_stop_cancels_the_rest_in_one_go(self):
+        self._use_output()
+        self.app.add_inputs([self.folder] + [self._make_wp(str(200 + i), f"WP {i}") for i in range(4)])
+        reached, resume = self._pause_worker("[1/5]")
+        self.app.start_extraction()
+        self._wait(reached.is_set)
+        self.assertEqual(self._statuses()[1:], ["Queued"] * 4)
+        self._click_remove(0)  # nothing can be removed now
+        self.assertEqual(len(self.app.input_paths), 5)
+        self.app.btn_stop.command()
+        resume.set()
+        self._wait(lambda: not self.app.is_running)
+        self.assertEqual(self._statuses()[1:], ["Cancelled"] * 4)
+        self.assertIn("1/5 extracted, 4 stopped", self.app.batch_status["text"])
+        self.assertIn("Stopped! Extracted 1 of 5", self.app.log_text.get("1.0", "end"))
+
+    def test_a_flood_of_updates_does_not_freeze_the_window(self):
+        done = []
+        for i in range(100):
+            self.app._post(lambda i: (time.sleep(0.005), done.append(i)), i)
+        self.app._start_polling()
+        self._wait(lambda: done)
+        self.assertLess(len(done), 100)
+        self._wait(lambda: len(done) == 100)
+        self.assertEqual(done, list(range(100)))
+
+    def test_an_error_planning_the_outputs_unlocks_the_window(self):
+        self._use_output()
+        with mock.patch.object(gui, "plan_outputs", side_effect=PermissionError(13, "Permission denied", "/x")):
+            self._run(self.folder)
+            self.assertIn("Failed: Permission denied: /x", self.app.status_label["text"])
+            self._run(self.folder, self._make_wp("456", "Midnight Wave"))
+        self.assertEqual(self._statuses(), ["Failed: Permission denied: /x"] * 2)
+        self.assertEqual((self.app.btn_run.text, self.app.btn_run.variant), ("Extract 2", "primary"))
+
+    def test_mpkg_from_browse_and_drop_is_extracted(self):
+        out = self._use_output()
+        phone = self.tmp / "phone.mpkg"
+        phone.write_bytes(pkg_bytes({"scene.json": b"{}", "materials/bg.tex": RGBA_TEX}, magic="PKGM0019"))
+        with mock.patch.object(gui.filedialog, "askopenfilenames", return_value=(str(phone),)) as dlg:
+            self.app.browse_input()
+        self.assertTrue(all("*.mpkg" in patterns for _label, patterns in dlg.call_args.kwargs["filetypes"][:2]))
+        self.assertEqual(self.app.input_paths, [phone])
+        self.app.clear_inputs()
+        self.app.on_drop(types.SimpleNamespace(data=f"{{{phone}}}"))
+        self._run()
+        self.assertIn("Saved", self.app.status_label["text"])
+        self.assertTrue(list((out / "phone").rglob("bg.*")))
+        self.assertIn(".mpkg", self.app.hint["text"])
+
+    def _confirm_steam(self, installed, user):
+        """Open Find in Steam over a fake library; user(dialog) picks, then the dialog is confirmed."""
+        def wait_window(dialog):
+            dialog.withdraw()
+            while not dialog._rows:
+                dialog.update()
+            user(dialog)
+            dialog.btn_select.command()
+        with mock.patch.object(wallpaper_browser, "find_installed_wallpapers", return_value=installed), \
+                mock.patch.object(self.app, "wait_window", wait_window):
+            self.app.open_wallpaper_browser()
+
+    def test_thousands_of_wallpapers_from_steam_are_queued_as_drawings(self):
+        installed = [
+            WallpaperInfo(str(i), f"Wallpaper {i:04d}", self.tmp / str(i), self.tmp / str(i) / "scene.pkg", None, None, "scene")
+            for i in range(2000)
+        ]
+        with mock.patch.object(gui, "wallpaper_from_folder") as reread:
+            self._confirm_steam(installed, lambda dialog: dialog._toggle_select_all())
+            reread.assert_not_called()
+        app, canvas = self.app, self.app.batch_canvas
+        self.assertEqual((app.btn_run.text, canvas.winfo_children()), ("Extract 2000", []))
+        self.assertEqual(self._row_texts()[0], ("Wallpaper 0000", "Ready"))
+        app._scroll_batch("moveto", 1)
+        self.assertEqual(self._row_texts()[-1], ("Wallpaper 1999", "Ready"))
+        self.assertLess(len(canvas.find_all()), 30)
+        self.assertLess(int(canvas["height"]), 200)
+
+        app._scroll_batch("moveto", 1000 / 2000)
+        self._click_remove(1001)
+        self.assertEqual(len(app.input_paths), 1999)
+        self.assertNotIn(installed[1001].asset_path, app.input_paths)
+        self.assertIn("Wallpaper 1002", dict(self._row_texts()))  # and the view stays where it was
+
+    def test_clear_queue_from_steam_empties_the_queue(self):
+        self.app.add_inputs([self.folder])
+        installed = [WallpaperInfo("123", "Night Sky", self.folder, self.folder / "scene.pkg", None, None, "scene")]
+
+        def user(dialog):
+            dialog._clear_selection()
+            self.assertEqual(dialog.btn_select.text, "Clear queue")
+        self._confirm_steam(installed, user)
+        self.assertEqual((self.app.input_paths, self.app.btn_run.variant), ([], "disabled"))
+
     def test_steam_dialog_removes_only_steam_wallpapers_from_a_mixed_queue(self):
         loose = self.tmp / "my_scene.pkg"
         loose.write_bytes(VALID_PKG)
         self.app.add_inputs([self.folder, loose])
 
-        def user(dialog):  # stands in for wait_window: unchecks everything and confirms
-            dialog.withdraw()
-            while not dialog._rows:
-                dialog.update()
+        def user(dialog):
             dialog._clear_selection()
             self.assertEqual(dialog.btn_select.text, "Remove from queue")
-            dialog.btn_select.command()
         installed = [WallpaperInfo("123", "Night Sky", self.folder, self.folder / "scene.pkg", None, None, "scene")]
-        with mock.patch.object(wallpaper_browser, "find_installed_wallpapers", return_value=installed), \
-                mock.patch.object(self.app, "wait_window", user):
-            self.app.open_wallpaper_browser()
+        self._confirm_steam(installed, user)
         self.assertEqual(self.app.input_paths, [loose])
 
     def test_browse_output_is_blocked_while_running(self):
