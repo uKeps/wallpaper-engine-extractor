@@ -8,11 +8,13 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 from urllib.parse import unquote, urlparse
 
+from wallpaper_engine_extractor import updater
 from wallpaper_engine_extractor.extractor import extract_package, wallpaper_output_name
 from wallpaper_engine_extractor.steam_finder import find_wallpaper_assets, wallpaper_from_folder
 from wallpaper_engine_extractor.tex_parser import HAS_PILLOW, extract_tex_file
@@ -534,9 +536,15 @@ class App(*_APP_BASES):
         main = self.main_frame = tk.Frame(self, bg=BG_COLOR, padx=px(28), pady=px(24))
         main.pack(fill="both", expand=True)
 
+        header = tk.Frame(main, bg=BG_COLOR)
+        header.pack(fill="x")
         tk.Label(
-            main, text="Wallpaper Engine Extractor", font=font(14, "semibold"), bg=BG_COLOR, fg=TEXT_COLOR
-        ).pack(anchor="w")
+            header, text="Wallpaper Engine Extractor", font=font(14, "semibold"), bg=BG_COLOR, fg=TEXT_COLOR
+        ).pack(side="left")
+        # Packed by show_update() once a newer release is found
+        self.btn_update = ModernButton(header, "", self.open_update, "accent", size=9, padx=10, pady=3)
+        # Its height is reserved from the start, so the window doesn't jump when it appears
+        tk.Frame(header, bg=BG_COLOR, height=self.btn_update.winfo_reqheight()).pack(side="right")
         tk.Label(
             main, text="Get the image or video out of any wallpaper.", font=font(10), bg=BG_COLOR, fg=TEXT_MUTED
         ).pack(anchor="w", pady=(px(2), px(16)))
@@ -693,6 +701,33 @@ class App(*_APP_BASES):
         self.btn_stop = ModernButton(footer, "Stop", self.cancel_extraction, "secondary")
         self.btn_open = ModernButton(footer, "Open folder", lambda: open_folder(self.result_dir), "primary")
         self.show_input()
+
+    def check_for_update(self) -> threading.Thread:
+        """Ask GitHub for a newer release without holding up the window; finding one shows the update button."""
+        from wallpaper_engine_extractor.__main__ import package_version  # that module is what launches this one
+
+        found = []  # filled by the thread; only poll(), on the main thread, touches Tk
+        thread = threading.Thread(
+            target=lambda: found.append(updater.newer_version(package_version())), daemon=True
+        )
+        thread.start()
+
+        def poll():
+            if thread.is_alive():
+                self.after(100, poll)
+            elif found and found[0]:
+                self.show_update(found[0])
+
+        self.after(100, poll)
+        return thread
+
+    def show_update(self, version: str):
+        self.btn_update.restyle(f"Update to {version}")
+        self.btn_update.pack(side="right")
+
+    def open_update(self):
+        # The exe is its own installer, so download the new one; from source there is only the release page
+        webbrowser.open(updater.EXE_DOWNLOAD if getattr(sys, "frozen", False) else updater.RELEASE_PAGE)
 
     def _style_widgets(self):
         style = ttk.Style()
@@ -1411,6 +1446,7 @@ def main(paths: Path | list[Path] | None = None):
         app.after_idle(app.set_input, paths)
     elif paths:
         app.after_idle(app.add_inputs, list(paths), True)
+    app.check_for_update()
     app.mainloop()
 
 

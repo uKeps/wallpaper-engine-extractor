@@ -62,6 +62,16 @@ The exe isn't code signed. Signing costs money every year, which is hard to just
 
 The exe is built from this repository's source by GitHub Actions. Each release includes a `checksums.txt` so you can check that your download matches: run `Get-FileHash WallpaperExtractor.exe` in PowerShell and compare the hash.
 
+#### How do I update?
+
+When a newer version is out, an **Update to x.y.z** button shows up at the top of the window. Click it and your browser downloads the new `WallpaperExtractor.exe`. Use it in place of the old file.
+
+Version 1.3.0 and older don't have this button: get the new exe from the [releases page](https://github.com/uKeps/wallpaper-engine-extractor/releases/latest) once, and later versions will tell you.
+
+#### Does the app go online?
+
+Only for that update check. Each time the window opens, it asks GitHub for the number of the latest release. Nothing about you or your wallpapers is sent, and the app works the same with no internet. To turn the check off, set the environment variable `WALLPAPER_EXTRACTOR_NO_UPDATE_CHECK=1`. The command line never checks.
+
 #### Does it work on Linux or macOS?
 
 There's no Linux or macOS download, but the app runs from source on both ([see below](#run-from-source-linux-macos-command-line)). **Find in Steam** checks the usual Steam folders on Linux, including Flatpak Steam, and on macOS.

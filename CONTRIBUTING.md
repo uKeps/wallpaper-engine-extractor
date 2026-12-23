@@ -27,6 +27,10 @@ Releases: bump `assets/version_info.txt` in a PR, then push a `v*` tag. That fil
 
 Pillow and tkinterdnd2 are both listed in `requirements.txt`, but the app must keep working without them. Every use is behind a `HAS_PILLOW` / `HAS_DND` guard with a real fallback: hand-built BMP output in `wallpaper_engine_extractor/tex_parser.py`, plain `tk.Tk` in `wallpaper_engine_extractor/gui.py`. An unguarded import of either one silently breaks the no-dependencies install path that the README promises (`test-minimal` catches it).
 
+## One network request, and only from the window
+
+The app goes online for one thing: `wallpaper_engine_extractor/updater.py` asks GitHub which release is the latest, and `gui.main()` starts that check when the window opens. The README promises users nothing else is sent, so don't add another request without changing that promise. The command line stays offline. So do the tests: `App()` alone never checks, only `gui.main()` does, and a test that needs a result patches `updater.newer_version`.
+
 ## Packaging
 
 `.\build.ps1` produces `dist\WallpaperExtractor.exe` (PyInstaller, onefile, windowed, about 17 MB). Python, Tk, Pillow and the `tkdnd` Tcl package are all bundled in.

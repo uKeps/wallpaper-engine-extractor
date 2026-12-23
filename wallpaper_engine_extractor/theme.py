@@ -175,12 +175,13 @@ VARIANTS = {
     "primary": (PRIMARY_COLOR, PRIMARY_TEXT, None, PRIMARY_HOVER),
     "secondary": (BG_COLOR, TEXT_COLOR, STRONG_BORDER, SECONDARY_HOVER),
     "ghost": (None, TEXT_MUTED, None, SECONDARY_HOVER),
+    "accent": (BG_COLOR, TEXT_COLOR, ACCENT_COLOR, SECONDARY_HOVER),  # green outline: good news
     "disabled": (SURFACE_COLOR, TEXT_MUTED, None, SURFACE_COLOR),
 }
 
 
 class ModernButton(tk.Label):
-    """A rounded button: variant "primary", "secondary" (outlined), "ghost" or "disabled".
+    """A rounded button: variant "primary", "secondary" (outlined), "ghost", "accent" or "disabled".
 
     A Label with the shape as its image and the text on top, so it can be restyled with restyle().
     """

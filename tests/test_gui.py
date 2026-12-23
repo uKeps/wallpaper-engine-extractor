@@ -3,6 +3,7 @@
 import json
 import sys
 import tempfile
+import time
 import tkinter as tk
 import types
 import unittest
@@ -322,6 +323,37 @@ class MainWindowTests(unittest.TestCase):
             if isinstance(patterns, str):
                 self.assertNotIn(";", patterns)
         self.assertEqual(self.app.input_paths, [self.folder / "scene.pkg", wp2 / "scene.pkg"])
+
+    def test_update_button_appears_only_for_a_newer_release(self):
+        self.assertEqual(self.app.btn_update.winfo_manager(), "")
+        for found in (None, "9.9.9"):
+            with mock.patch.object(gui.updater, "newer_version", return_value=found):
+                self.app.check_for_update().join()
+                time.sleep(0.15)  # the window looks at the finished check on a 100 ms timer
+                self.app.update()
+            self.assertEqual(bool(self.app.btn_update.winfo_manager()), bool(found))
+        self.assertEqual(self.app.btn_update.text, "Update to 9.9.9")
+
+    def test_update_button_downloads_the_exe_or_opens_the_release_page(self):
+        self.app.show_update("9.9.9")
+        for frozen, url in ((True, gui.updater.EXE_DOWNLOAD), (False, gui.updater.RELEASE_PAGE)):
+            with mock.patch.object(sys, "frozen", frozen, create=True), \
+                    mock.patch.object(gui.webbrowser, "open") as open_url:
+                self.app.btn_update.command()
+            open_url.assert_called_once_with(url)
+
+    def test_showing_the_update_button_does_not_resize_the_window(self):
+        self.app.update_idletasks()
+        before = (self.app.winfo_reqwidth(), self.app.winfo_reqheight())
+        self.app.show_update("10.20.30")
+        self.app.update_idletasks()
+        self.assertEqual((self.app.winfo_reqwidth(), self.app.winfo_reqheight()), before)
+
+    def test_only_the_launcher_checks_for_updates(self):
+        # App() alone stays offline: these tests build it without asking GitHub
+        with mock.patch.object(gui, "App") as app_class:
+            gui.main()
+        app_class.return_value.check_for_update.assert_called_once_with()
 
 
 class WallpaperBrowserDialogTests(unittest.TestCase):
