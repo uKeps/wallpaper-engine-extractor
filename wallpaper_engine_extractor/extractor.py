@@ -64,6 +64,7 @@ MEDIA_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tga", ".tif", ".tiff", ".ico", ".dds", ".avif",
     ".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v",
 }
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus"}
 
 # Safety limits, far above what real packages use
 MAX_ENTRIES = 100_000
@@ -449,7 +450,7 @@ def compose_scene_image(root: Path, textures: dict[Path, list[Path]], output_pat
         try:
             with Image.open(img_path) as raw_im:  # reads the header only
                 source_w, source_h = raw_im.size
-        except Exception:
+        except Exception:  # noqa: S112 - unreadable layer image is skipped cleanly
             continue
 
         size = _vec(obj.get("size"), 2)
@@ -486,7 +487,7 @@ def compose_scene_image(root: Path, textures: dict[Path, list[Path]], output_pat
                 layer = raw_im.convert("RGBA")
         except MemoryError:
             raise  # composing without this layer would give a wrong image
-        except Exception:
+        except Exception:  # noqa: S112 - corrupt layer image is skipped cleanly
             continue
 
         if wsx < 0:
@@ -593,14 +594,60 @@ def resolve_output_dir(output_dir: Path) -> Path:
     return dest
 
 
+def _pid_alive(pid: int) -> bool:
+    """Whether a process with the given PID is still running."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if sys.platform == "win32":
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.windll.kernel32.GetLastError() != 87  # ERROR_INVALID_PARAMETER means no such process
+        try:
+            code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _sweep_stale_staging(folder: Path, prefix: str, own_name: str) -> None:
+    """Remove stale temp folders left by killed processes for the same destination, never active ones."""
+    if not os.path.isdir(folder):
+        return
+    with contextlib.suppress(OSError):
+        for entry in os.listdir(folder):
+            if entry == own_name or entry == prefix:
+                shutil.rmtree(folder / entry, ignore_errors=True)
+            elif entry.startswith(prefix + "-"):
+                tail = entry[len(prefix) + 1:]
+                try:
+                    other_pid = int(tail, 16)
+                except ValueError:
+                    continue
+                if not _pid_alive(other_pid):
+                    shutil.rmtree(folder / entry, ignore_errors=True)
+
+
 @contextlib.contextmanager
 def staging_folder(dest: Path):
     """A temporary folder on the same disk as dest, always gone at the end, even on Ctrl-C.
 
-    It sits inside dest if that exists, else beside it. The name is short because of the Windows path
-    limit, and fixed for each output so the next run removes what a killed process left.
+    It sits inside dest if that exists, else beside it. The name includes this process's PID so two
+    concurrent extractions into the same folder don't collide, while stale ones from dead processes
+    are swept up automatically.
     """
-    name = f"{TEMP_PREFIX}{zlib.crc32(dest.name.encode('utf-8', 'surrogatepass')):08x}"
+    prefix = f"{TEMP_PREFIX}{zlib.crc32(dest.name.encode('utf-8', 'surrogatepass')):08x}"
+    name = f"{prefix}-{os.getpid():x}"
     home = dest if dest.is_dir() else dest.parent
     stage = home / name
     created: list[Path] = []
@@ -610,8 +657,8 @@ def staging_folder(dest: Path):
                 if not os.path.isdir(parent):
                     parent.mkdir()
                     created.append(parent)
-            for leftover in {stage, dest.parent / name}:
-                shutil.rmtree(leftover, ignore_errors=True)
+            for folder in {home, dest.parent}:
+                _sweep_stale_staging(folder, prefix, name)
             stage.mkdir()
         except OSError as e:
             raise OSError(e.errno, e.strerror, str(dest)) from e
@@ -745,6 +792,8 @@ def is_extracted(
     extract_tex: bool = True,
     extract_all_mipmaps: bool = False,
     cleanup_non_images: bool = False,
+    keep_audio: bool = False,
+    main_only: bool = False,
 ) -> bool:
     """Whether output_dir already holds everything extracting this package or video would give.
 
@@ -755,7 +804,7 @@ def is_extracted(
     marker = read_json_dict(output_dir / MARKER_NAME)
     options = None
     if input_path.suffix.lower() in PACKAGE_EXTENSIONS:
-        options = _package_options(extract_tex, extract_all_mipmaps, cleanup_non_images)
+        options = _package_options(extract_tex, extract_all_mipmaps, cleanup_non_images, keep_audio, main_only)
     try:
         expected = output_marker(input_path, options)
         files = marker.get("files")
@@ -769,12 +818,23 @@ def is_extracted(
         return False
 
 
-def _package_options(extract_tex: bool, extract_all_mipmaps: bool, cleanup_non_images: bool) -> dict:
-    return {
+def _package_options(
+    extract_tex: bool,
+    extract_all_mipmaps: bool,
+    cleanup_non_images: bool,
+    keep_audio: bool = False,
+    main_only: bool = False,
+) -> dict:
+    options = {
         "extract_tex": bool(extract_tex),
         "extract_all_mipmaps": bool(extract_all_mipmaps),
         "cleanup_non_images": bool(cleanup_non_images),
     }
+    if keep_audio:
+        options["keep_audio"] = True
+    if main_only:
+        options["main_only"] = True
+    return options
 
 
 def _is_free(folder: Path, key: str) -> bool:
@@ -836,6 +896,8 @@ def extract_package(
     cleanup_non_images: bool = False,
     log_callback=None,
     problems: list[str] | None = None,
+    keep_audio: bool = False,
+    main_only: bool = False,
 ) -> list[Path]:
     """Extract all files from a Wallpaper Engine .pkg or .mpkg package.
 
@@ -852,15 +914,19 @@ def extract_package(
         log_callback: Optional callable for logging progress (e.g. log_callback(message)).
         problems: Optional list that receives "<file>: <reason>" for each file that was skipped or
             couldn't be converted.
+        keep_audio: If True, keep audio files (.mp3, .wav, .ogg, etc.) during cleanup.
+        main_only: If True, save only the main/composed wallpaper image (or embedded video).
 
     Returns:
         List of paths to the extracted/converted files.
 
     Raises:
         NothingToExtract: If the package is empty, or nothing is left after the cleanup.
-        ValueError: If the package is damaged, or cleanup_non_images is set and none of its textures
-            could be decoded.
+        ValueError: If the package is damaged, or cleanup_non_images/main_only is set and none of
+            its textures could be decoded.
     """
+    if main_only and not extract_tex:
+        raise ValueError("Cannot use main_only when texture conversion is disabled")
     pkg_path = Path(pkg_path)
     if output_dir is None:
         # Default to a folder next to the package
@@ -875,7 +941,9 @@ def extract_package(
 
     log(f"Reading package metadata for {pkg_path.name}...")
     info = parse_package(pkg_path)
-    marker = output_marker(pkg_path, _package_options(extract_tex, extract_all_mipmaps, cleanup_non_images))
+    marker = output_marker(
+        pkg_path, _package_options(extract_tex, extract_all_mipmaps, cleanup_non_images, keep_audio, main_only)
+    )
     log(f"Found {len(info.files)} files inside package ({info.root})")
     if not info.files:
         raise NothingToExtract("Nothing to extract: the package is empty")
@@ -1006,14 +1074,39 @@ def extract_package(
         if main_copy and main_copy not in all_paths:
             all_paths.append(main_copy)
 
+        # When main_only is set and the scene had no full-size background (e.g. an embedded MP4
+        # phone export or a tiny texture), fall back to the largest embedded video or media image.
+        if main_only and not main_copy:
+            videos = [p for p in all_paths if p.suffix.lower() in {".mp4", ".webm"}]
+            media_imgs = [p for p in all_paths if p.suffix.lower() in MEDIA_EXTENSIONS and p not in videos]
+            fallback = max(videos, key=lambda p: p.stat().st_size, default=None) or max(
+                media_imgs, key=lambda p: p.stat().st_size, default=None
+            )
+            if fallback:
+                copy = stage / f"{title}{fallback.suffix}"
+                if fallback != copy:
+                    shutil.copyfile(fallback, copy)
+                main_copy = copy
+                if main_copy not in all_paths:
+                    all_paths.append(main_copy)
+                log(f"Main media: {main_copy.name}")
+
         # 3. Clean up non-image files if requested. A .tex is only removed once it was converted, so nothing is lost.
-        if cleanup_non_images:
+        keep_exts = MEDIA_EXTENSIONS | AUDIO_EXTENSIONS if keep_audio else MEDIA_EXTENSIONS
+        if main_only:
+            log("Keeping only the main wallpaper image...")
+            for file_path in all_paths:
+                if file_path != main_copy:
+                    with contextlib.suppress(OSError):
+                        file_path.unlink(missing_ok=True)
+            all_paths = [main_copy] if main_copy and main_copy.is_file() else []
+        elif cleanup_non_images:
             log("Cleaning up non-image files...")
             made_here = {*converted_image_paths, main_copy}
             kept_paths: list[Path] = []
             for file_path in all_paths:
                 suffix = file_path.suffix.lower()
-                if file_path not in made_here and suffix not in MEDIA_EXTENSIONS and (
+                if file_path not in made_here and suffix not in keep_exts and (
                         suffix != ".tex" or file_path in converted_tex):
                     try:
                         file_path.unlink(missing_ok=True)
@@ -1030,9 +1123,9 @@ def extract_package(
         failed = len(tex_files) - len(converted_tex) if extract_tex else 0
         if failed:
             log(f"{failed} of {len(tex_files)} texture(s) couldn't be converted")
-            has_media = any(p.suffix.lower() in MEDIA_EXTENSIONS for p in all_paths)
+            has_media = any(p.suffix.lower() in keep_exts for p in all_paths)
             # Without the cleanup the raw files were asked for too, so they are kept and the textures reported
-            if cleanup_non_images and not converted_tex and not has_media:
+            if (cleanup_non_images or main_only) and not converted_tex and not has_media:
                 raise ValueError(f"Couldn't decode any image in this wallpaper: {first_tex_error}")
 
         # 4. Move the result to the output folder

@@ -39,6 +39,7 @@ class WallpaperInfo:
     video_path: Optional[Path]
     preview_path: Optional[Path]
     wp_type: str
+    mtime: float = 0.0
 
     @property
     def asset_path(self) -> Optional[Path]:
@@ -185,14 +186,26 @@ def wallpaper_from_folder(folder: Path) -> Optional[WallpaperInfo]:
     raw_type = project.get("type")
     wp_type = raw_type.strip().lower() if isinstance(raw_type, str) and raw_type.strip() else "unknown"
 
+    pkg_path = _find_pkg(folder, project)
+    video_path = _find_video(folder, project)
+    mtime = 0.0
+    for candidate in (folder, pkg_path, video_path, folder / "project.json"):
+        if candidate is None:
+            continue
+        try:
+            mtime = max(mtime, candidate.stat().st_mtime)
+        except OSError:
+            continue
+
     return WallpaperInfo(
         workshop_id=folder.name,
         title=title,
         folder=folder,
-        pkg_path=_find_pkg(folder, project),
-        video_path=_find_video(folder, project),
+        pkg_path=pkg_path,
+        video_path=video_path,
         preview_path=_find_preview(folder, project),
         wp_type=wp_type,
+        mtime=mtime,
     )
 
 

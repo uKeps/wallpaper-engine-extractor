@@ -26,8 +26,8 @@ def latest_version(timeout: float = 5) -> str | None:
     A HEAD request, so the page is never downloaded, and not the GitHub API, which limits
     requests per IP address.
     """
-    request = urllib.request.Request(RELEASE_PAGE, method="HEAD")
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    request = urllib.request.Request(RELEASE_PAGE, method="HEAD")  # noqa: S310 - pinned HTTPS GitHub URL
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - pinned HTTPS GitHub URL
         match = re.fullmatch(r"https://github\.com/[^/]+/[^/]+/releases/tag/(v?[\d.]+)", response.geturl())
     return match.group(1).removeprefix("v") if match and parse_version(match.group(1)) else None
 

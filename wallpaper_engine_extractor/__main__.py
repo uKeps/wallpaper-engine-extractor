@@ -2,13 +2,20 @@
 
 import argparse
 import contextlib
+import errno
 import os
 import re
 import sys
 from importlib import metadata
 from pathlib import Path
 
-from wallpaper_engine_extractor.extractor import extract_package, failure_reason, is_extracted, plan_outputs
+from wallpaper_engine_extractor.extractor import (
+    DISK_ERRORS,
+    extract_package,
+    failure_reason,
+    is_extracted,
+    plan_outputs,
+)
 from wallpaper_engine_extractor.steam_finder import PACKAGE_EXTENSIONS, find_wallpaper_assets
 from wallpaper_engine_extractor.tex_parser import extract_tex_file
 from wallpaper_engine_extractor.video_extractor import extract_video_file, SUPPORTED_VIDEO_EXTENSIONS
@@ -22,8 +29,15 @@ def say(*args, error=False):
     """Print to stdout, or to stderr for errors."""
     try:
         print(*args, file=sys.stderr if error else sys.stdout)
-    except OSError as e:  # a closed pipe is BrokenPipeError on Linux, a plain OSError 22 on Windows
+    except BrokenPipeError as e:
         raise OutputClosed from e
+    except OSError as e:
+        # On Windows a closed pipe raises OSError(EINVAL=22); real disk errors (ENOSPC/EROFS/EIO) must propagate.
+        if e.errno in DISK_ERRORS:
+            raise
+        if e.errno in (errno.EPIPE, errno.EINVAL):
+            raise OutputClosed from e
+        raise
 
 
 def extract_one(input_path: Path, output_dir: Path | None, options: dict, problems: list[str]) -> Path:
@@ -77,12 +91,17 @@ def run_cli(args):
     if not args.input or not args.input.strip():
         say("Error: Input path cannot be empty.", error=True)
         sys.exit(1)
+    if args.main_only and args.no_tex_convert:
+        say("Error: --main-only cannot be combined with --no-tex-convert.", error=True)
+        sys.exit(1)
     input_path = Path(args.input).resolve()
     output_dir = Path(args.output) if args.output else None
     options = {
         "extract_tex": not args.no_tex_convert,
         "extract_all_mipmaps": args.all_mipmaps,
         "cleanup_non_images": not args.no_cleanup,
+        "keep_audio": args.keep_audio,
+        "main_only": args.main_only,
     }
 
     if input_path.is_dir():
@@ -190,8 +209,9 @@ def run_command(command, *args):
         except KeyboardInterrupt:
             say("Stopped. Wallpapers already extracted were kept.", error=True)
             sys.exit(130)
-        except OSError as e:  # e.g. the input is inside a folder without permission
-            say(f"Error: {failure_reason(e)}", error=True)
+        except OSError as e:  # e.g. the input is inside a folder without permission or disk full
+            with contextlib.suppress(OSError):
+                say(f"Error: {failure_reason(e)}", error=True)
             sys.exit(1)
     except OutputClosed:
         # Python flushes both at exit, and would complain about the closed pipe there
@@ -249,6 +269,16 @@ def main():
         "--no-cleanup",
         action="store_true",
         help="Disable cleaning up non-image files (keeps shaders, scene.json, scripts, etc.)."
+    )
+    parser.add_argument(
+        "--keep-audio",
+        action="store_true",
+        help="Keep audio files (.mp3, .wav, .ogg, etc.) when cleaning up non-image files."
+    )
+    parser.add_argument(
+        "--main-only",
+        action="store_true",
+        help="Save only the main (or composed) image for each scene wallpaper."
     )
     parser.add_argument(
         "--overwrite",
