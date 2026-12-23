@@ -2,6 +2,7 @@ import errno
 import json
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -102,6 +103,23 @@ class PackageTest(unittest.TestCase):
                             problems=problems)
         self.assertRegex(problems[0], "^a.tex: .+")
         self.assertFalse(self.out.exists())  # the texture is still in the package
+
+    def test_all_textures_failing_without_cleanup_keeps_the_raw_files(self):
+        # Without the cleanup, everything in the package was asked for, undecoded textures included
+        self.pkg.write_bytes(pkg_bytes({"a.tex": b"junk", "b.json": b"{}"}))
+        problems = []
+        extract_package(self.pkg, self.out, log_callback=self.logs.append, problems=problems)
+        self.assertEqual(self.files(), ["a.tex", "b.json"])
+        self.assertRegex(problems[0], "^a.tex: .+")
+        self.assertFalse(is_extracted(self.pkg, self.out))  # the next run tries that texture again
+
+    @unittest.skipUnless(sys.platform == "win32", "Explorer hides a file by its attribute, not by a leading dot")
+    def test_marker_is_hidden_on_windows(self):
+        self.pkg.write_bytes(pkg_bytes({"a.tex": RGBA_TEX}))
+        for _ in range(2):  # the second run replaces a marker that is already hidden
+            extract_package(self.pkg, self.out, cleanup_non_images=True, log_callback=self.logs.append)
+            self.assertTrue(os.stat(self.out / MARKER_NAME).st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)
+        self.assertTrue(is_extracted(self.pkg, self.out, cleanup_non_images=True))
 
     def test_unsafe_entry_names_are_skipped(self):
         self.pkg.write_bytes(pkg_bytes({"../evil.txt": b"x", "ok.json": b"{}"}))
@@ -500,11 +518,16 @@ class PackageTest(unittest.TestCase):
                      json.dumps(good | {"files": "a.png"}), json.dumps(good | {"files": [5]}),
                      json.dumps(good | {"files": []}), json.dumps(good | {"files": ["../outside.txt"]})):
             with self.subTest(text[:60]):
-                (self.out / MARKER_NAME).write_text(text)
+                self.replace_marker(text)
                 self.assertFalse(is_extracted(self.pkg, self.out))
                 output_owner(self.out)  # doesn't raise
-        (self.out / MARKER_NAME).write_text('{"owner": 5}')
+        self.replace_marker('{"owner": 5}')
         self.assertIsNone(output_owner(self.out))
+
+    def replace_marker(self, text):
+        marker = self.out / MARKER_NAME
+        marker.unlink()  # Windows refuses to write over a hidden file
+        marker.write_text(text)
 
     def test_failure_reason(self):
         for exc, expected in (

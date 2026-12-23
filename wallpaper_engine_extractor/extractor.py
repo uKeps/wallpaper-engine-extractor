@@ -1,6 +1,7 @@
 """Core parser and extractor for Wallpaper Engine .pkg files."""
 
 import contextlib
+import ctypes
 import errno
 import functools
 import itertools
@@ -10,6 +11,7 @@ import os
 import re
 import shutil
 import struct
+import sys
 import time
 import zlib
 from dataclasses import dataclass
@@ -662,6 +664,9 @@ def publish(stage: Path, dest: Path, files: list[str], marker: dict) -> dict[str
     def save_marker(folder: Path, **changes):
         staged = stage / MARKER_NAME
         staged.write_text(json.dumps({**marker, "files": files, **changes}), encoding="utf-8")
+        if sys.platform == "win32":
+            # Explorer shows dot files: hidden, the marker doesn't sit among the user's images
+            ctypes.windll.kernel32.SetFileAttributesW(str(staged), 2)  # FILE_ATTRIBUTE_HIDDEN
         if folder != stage:
             _move(staged, folder / MARKER_NAME)
 
@@ -837,7 +842,8 @@ def extract_package(
 
     Raises:
         NothingToExtract: If the package is empty, or nothing is left after the cleanup.
-        ValueError: If the package is damaged, or it has textures and none of them could be decoded.
+        ValueError: If the package is damaged, or cleanup_non_images is set and none of its textures
+            could be decoded.
     """
     pkg_path = Path(pkg_path)
     if output_dir is None:
@@ -1003,7 +1009,8 @@ def extract_package(
         if failed:
             log(f"{failed} of {len(tex_files)} texture(s) couldn't be converted")
             has_media = any(p.suffix.lower() in MEDIA_EXTENSIONS for p in all_paths)
-            if not converted_tex and not has_media:
+            # Without the cleanup the raw files were asked for too, so they are kept and the textures reported
+            if cleanup_non_images and not converted_tex and not has_media:
                 raise ValueError(f"Couldn't decode any image in this wallpaper: {first_tex_error}")
 
         # 4. Move the result to the output folder
