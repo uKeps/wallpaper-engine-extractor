@@ -195,7 +195,7 @@ class DesktopWallpaperTest(unittest.TestCase):
             desktop_wallpaper.set_desktop_wallpaper(img)
 
     def test_set_desktop_wallpaper_macos_passes_path_via_argv(self):
-        img = self.tmp / 'quote "and" space.png'
+        img = self.tmp / "my 'cool' wallpaper.png"
         img.write_bytes(b"\x89PNG\r\n\x1a\n")
         ok = mock.Mock(returncode=0, stdout="", stderr="")
         with mock.patch.object(desktop_wallpaper.sys, "platform", "darwin"), \
@@ -205,6 +205,15 @@ class DesktopWallpaperTest(unittest.TestCase):
         self.assertEqual(cmd[0], "osascript")
         self.assertEqual(cmd[-1], str(img.resolve()))
         self.assertFalse(run.call_args.kwargs.get("shell", False))
+
+        # Also verify paths containing double quotes (invalid on NTFS) are passed via argv, never interpolated
+        quoted = Path('/tmp/quote "and" space.png')
+        with mock.patch.object(desktop_wallpaper.sys, "platform", "darwin"), \
+                mock.patch.object(desktop_wallpaper.os.path, "isfile", return_value=True), \
+                mock.patch.object(Path, "resolve", return_value=quoted), \
+                mock.patch.object(desktop_wallpaper.subprocess, "run", return_value=ok) as run_q:
+            desktop_wallpaper.set_desktop_wallpaper(quoted)
+        self.assertEqual(run_q.call_args.args[0][-1], str(quoted))
 
     def test_set_desktop_wallpaper_linux_backends(self):
         img = self.tmp / "bg.png"

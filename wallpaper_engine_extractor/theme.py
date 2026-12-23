@@ -62,10 +62,12 @@ else:
 
 # Preferred font families per platform; init_scale() picks the first installed one (fixes D8 on non-Xft Linux Tk).
 FONT_FALLBACKS = (
-    "Segoe UI", "Inter", "SF Pro Text", "Noto Sans", "DejaVu Sans", "Liberation Sans", "Helvetica", "TkDefaultFont"
+    "Segoe UI", "Inter", "SF Pro Text", "Liberation Sans", "Ubuntu", "Noto Sans", "Helvetica", "DejaVu Sans",
+    "TkDefaultFont",
 )
 MONO_FALLBACKS = (
-    "Consolas", "JetBrains Mono", "SF Mono", "DejaVu Sans Mono", "Liberation Mono", "Courier New", "TkFixedFont"
+    "Consolas", "JetBrains Mono", "SF Mono", "Liberation Mono", "Ubuntu Mono", "DejaVu Sans Mono", "Courier New",
+    "TkFixedFont",
 )
 FONT = "Segoe UI"
 MONO_FONT = "Consolas"

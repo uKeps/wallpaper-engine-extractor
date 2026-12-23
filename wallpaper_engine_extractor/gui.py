@@ -567,15 +567,17 @@ class App(*_APP_BASES):
         main = self.main_frame = tk.Frame(self, bg=BG_COLOR, padx=px(28), pady=px(24))
         main.pack(fill="both", expand=True)
 
-        header = tk.Frame(main, bg=BG_COLOR)
+        header = tk.Frame(main, bg=BG_COLOR, width=px(CONTENT_WIDTH))
         header.pack(fill="x")
-        tk.Label(
-            header, text="Wallpaper Engine Extractor", font=font(14, "semibold"), bg=BG_COLOR, fg=TEXT_COLOR
-        ).pack(side="left")
+        self.title_label = tk.Label(
+            header, text="Wallpaper Engine Extractor", font=font(14, "semibold"), bg=BG_COLOR, fg=TEXT_COLOR, anchor="w"
+        )
         # Packed by show_update() once a newer release is found
         self.btn_update = ModernButton(header, "", self.open_update, "accent", size=9, padx=10, pady=3)
-        # Its height is reserved from the start, so the window doesn't jump when it appears
-        tk.Frame(header, bg=BG_COLOR, height=self.btn_update.winfo_reqheight()).pack(side="right")
+        # Fixed width + reserved height so showing the update button never resizes the window on any font
+        header.configure(height=max(self.title_label.winfo_reqheight(), self.btn_update.winfo_reqheight()))
+        header.pack_propagate(False)
+        self.title_label.pack(side="left", fill="y")
         tk.Label(
             main, text="Get the image or video out of any wallpaper.", font=font(10), bg=BG_COLOR, fg=TEXT_MUTED
         ).pack(anchor="w", pady=(px(2), px(16)))
@@ -695,23 +697,23 @@ class App(*_APP_BASES):
             readonlybackground=BG_COLOR, fg=TEXT_COLOR, relief="flat", bd=0, highlightthickness=0
         ).pack(side="left", fill="x", expand=True, padx=(px(8), 0))
         chk_style = "Flat.TCheckbutton" if self.check_images[0] else "TCheckbutton"
-        cleanup_row = tk.Frame(settings, bg=BG_COLOR)
-        cleanup_row.pack(fill="x", pady=(px(6), 0))
         self.chk_cleanup = ttk.Checkbutton(
-            cleanup_row, text="Only keep images and videos", variable=self.cleanup_non_images_var,
+            settings, text="Only keep images and videos", variable=self.cleanup_non_images_var,
             style=chk_style, takefocus=True,
         )
-        self.chk_cleanup.pack(side="left")
+        self.chk_cleanup.pack(anchor="w", pady=(px(6), 0))
+        options_row = tk.Frame(settings, bg=BG_COLOR)
+        options_row.pack(fill="x", pady=(px(2), 0))
+        self.chk_main_only = ttk.Checkbutton(
+            options_row, text="Only save main image", variable=self.main_only_var,
+            style=chk_style, takefocus=True,
+        )
+        self.chk_main_only.pack(side="left")
         self.chk_keep_audio = ttk.Checkbutton(
-            cleanup_row, text="Keep audio", variable=self.keep_audio_var,
+            options_row, text="Keep audio", variable=self.keep_audio_var,
             style=chk_style, takefocus=True,
         )
         self.chk_keep_audio.pack(side="left", padx=(px(14), 0))
-        self.chk_main_only = ttk.Checkbutton(
-            settings, text="Only save main image", variable=self.main_only_var,
-            style=chk_style, takefocus=True,
-        )
-        self.chk_main_only.pack(anchor="w", pady=(px(2), 0))
         if not HAS_PILLOW:
             tk.Label(
                 settings, text="Pillow not installed: RAW textures will be saved as BMP",
@@ -776,6 +778,8 @@ class App(*_APP_BASES):
     def show_update(self, version: str):
         self.btn_update.restyle(f"Update to {version}")
         self.btn_update.pack(side="right")
+        room = px(CONTENT_WIDTH) - self.btn_update.winfo_reqwidth() - px(8)
+        self.title_label.configure(text=_fit("Wallpaper Engine Extractor", self.title_label["font"], room))
 
     def open_update(self):
         # The exe is its own installer, so download the new one; from source there is only the release page
