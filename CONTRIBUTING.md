@@ -6,18 +6,23 @@ Python 3.12 in practice, **3.10+ minimum**: the code uses PEP 604 unions (`Path 
 
 ## Workflow
 
-`master` is protected: changes land only through a pull request, and three checks must pass.
+`master` is protected: changes land only through a pull request, and the CI gates must pass.
 
-- `build`: Windows, Python 3.12, unit tests with Pillow, then the exe. A packaging break surfaces here instead of during a release.
+- `lint`: ruff bug + security rules (`[tool.ruff.lint]` in `pyproject.toml`), pinned version, plus `compileall`.
 - `test-minimal`: Python 3.10 with no optional dependencies, the install path the README promises.
-- `lint`: ruff, pyflakes rules only (`F`), pinned version.
+- `test-linux-full`: Linux Python 3.12 with Pillow and `xvfb-run` covering GUI and Steam browser tests.
+- `test-packaging`: builds the sdist and wheel, checks bundled assets (`icon.ico`), installs the wheel in a clean venv and smoke-tests the CLI.
+- `build`: Windows, Python 3.12, unit tests with Pillow, then the exe, verifying its embedded PE version and checksum.
+- `release`: runs on `v*` tags only after every check above passes, re-verifies the tag and SHA256 checksum, and publishes the GitHub release.
 
 Run the same checks locally before pushing:
 
 ```bash
 python -m unittest discover -s tests
-pipx run ruff==0.12.0 check --select F --target-version py310 .
+pipx run ruff==0.12.0 check .
 ```
+
+`tests/test_quality_gate.py` enforces security invariants (no dynamic execution or `shell=True`, single network boundary in `updater.py`, guarded optional imports), release version consistency, and test-suite lint rules (no empty or shadowed tests).
 
 Commits and PR titles follow [Conventional Commits](https://www.conventionalcommits.org/). Everything in the repo is in English: code, comments, docs, commit messages.
 

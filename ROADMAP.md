@@ -5,7 +5,7 @@
 
 ## Next
 <!-- Ordered; the top item is what starts when Now frees up. At most 10. -->
-1. winget: write portable manifests for 1.4.0 (`uKeps.WallpaperEngineExtractor`) and submit to microsoft/winget-pkgs — why: no Wallpaper Engine extractor is on winget; Windows is the main audience
+1. winget: write portable manifests for 1.5.0 (`uKeps.WallpaperEngineExtractor`) and submit to microsoft/winget-pkgs — why: no Wallpaper Engine extractor is on winget; Windows is the main audience
 2. AUR: `wallpaper-engine-extractor` PKGBUILD built with python-build/python-installer from the release tarball — why: empty niche, low effort
 3. Demo GIF in the README (Find in Steam → Extract → Open folder) — why: search visitors decide on the first screen, and the best presented tool in this niche shows 11 of them
 4. README in Simplified Chinese — why: the Chinese-first GUIs in this niche have 4 to 16 times our downloads, and every GUI above 100 stars but ours ships Chinese
@@ -18,11 +18,8 @@
 | D1 | The exe is built windowed (`console=False`, `sys.stdout` is `None`), so CLI flags passed to it print nothing (`--version`, `--list-wallpapers`). A single file opened with the exe now opens the window (2026-11-20, #12) | Users of the winget command alias think the CLI is broken | Keep docs saying the CLI is from source; or `AttachConsole` + reopen `CONOUT$` / ship a separate console shim |
 | D2 | Scene composition covers static 2D image layers (position, alignment, scale, rotation, alpha, tint, normal/translucent/additive blending); live shaders, particles, puppets and video backgrounds are not rendered | Scenes driven primarily by shaders, 3D puppets or video layers won't match the live engine frame | Only solvable by running an actual shader/engine renderer |
 | D3 | Unsigned PyInstaller onefile exe | Defender/SmartScreen false positives, manual review on winget | See O1 |
-| D5 | Two extractions into the same output folder at the same time share one temporary folder | One of them fails with a file-not-found error; the other finishes | A temporary name per process, plus a sweep of stale ones |
 | D6 | Without Pillow, a small `.tex` inside the limits can still write about 2 GiB of BMP and take minutes of CPU | A hostile wallpaper is slow and disk-hungry on the no-dependencies install | Lower `MAX_TOTAL_MIPMAP_BYTES` when Pillow is missing |
-| D7 | An embedded image that isn't an image is saved as it is and counted as a success; converting a loose `.tex` writes through a symlink already in the output folder | A garbage `.png` in the output; a write outside the folder only if the user's folder already holds such a link | Check the magic bytes of embedded images; resolve the target before writing, as packages do |
-| D8 | On a Linux Tk built without Xft (uv's Python, some pyenv builds) the window renders in the bitmap `fixed` font, and `theme.py` has no fallback list | The app looks broken to people who run it from source that way | A font fallback list, and a line in the README |
-| D9 | The `×` on a queue row and the log aren't reachable by keyboard; redirected output on a full disk ends with exit code 1 and no message | Keyboard-only users can't remove one item; a rare silent failure in scripts | `takefocus` and key bindings on the row; tell `ENOSPC` from a closed pipe |
+| D9 | The `×` on a queue row and the log aren't reachable by keyboard | Keyboard-only users can't remove one item | `takefocus` and key bindings on the row |
 
 ## Decisions pending
 <!-- Questions only a human can settle. Each states the options and a recommendation. -->
@@ -45,6 +42,7 @@
 
 ## Done (recent)
 <!-- Last ~10 items, newest first, each with its PR/commit. Older ones: delete; git has them. -->
+- 2026-12-23 — v1.5.0: Find in Steam sorting (**A–Z** / **Recent** by `mtime`); **Only save main image** (`--main-only`) and **Keep audio** (`--keep-audio`) modes in GUI and CLI; one-click **Set wallpaper** button (Windows/macOS/Linux); per-process staging folders (fixes D5), embedded image magic validation + loose `.tex` symlink guard (fixes D7), Linux Tk font fallback list (fixes D8), `ENOSPC` vs broken-pipe separation (partial D9); strict Ruff bug+security rules, `test_quality_gate.py` AST/security/test-lint suite, and 6-job gated CI/CD pipeline (`lint`, `test-minimal`, `test-linux-full`, `test-packaging`, Windows `build` with `.exe` PE verification, and gated `release`)
 - 2026-12-23 — v1.4.0: an update button fed by one request to GitHub; `.mpkg` packages and ETC2 textures; extraction through a temporary folder, so nothing is left half-done; a bad `project.json`, file name or folder no longer stops a batch; limits against hostile wallpapers; a marker per output folder that keeps equal titles apart and lets a batch skip what is already extracted (`--overwrite`); Find in Steam draws only the visible rows, loads thumbnails lazily, works from the keyboard and filters by type (fixes D4); the reason of a failure on its row, errors on stderr; the cleanup keeps only images and videos (#18)
 - 2026-11-28 — v1.3.0: GUI batch extraction (multi-select in Find in Steam, multi-file Browse, cross-platform multi-drop, scrollable queue with stop/progress and duplicate-title handling), 2D `scene.json` layer compositor, 8K RGBA8888 (256 MiB) `.tex` sprite-sheet support, Linux default file manager (`gio open`) fix, and Windows/Linux UI+UX+QA hardening
 - 2026-11-20 — Dropped PyPI publishing: the exe is the product, other platforms run from source (#16)
