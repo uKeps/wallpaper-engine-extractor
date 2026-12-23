@@ -533,6 +533,7 @@ def _plan_gif(info: TexInfo) -> dict[int, list[tuple]]:
     plan: dict[int, list[tuple]] = {}
     sizes: dict[int, tuple[int, int]] = {}
     frame_pixels = 0
+    outside = None
     for idx, f in enumerate(info.frames):
         if f.image_id not in plan:
             if not 0 <= f.image_id < len(info.images):
@@ -556,7 +557,9 @@ def _plan_gif(info: TexInfo) -> dict[int, list[tuple]]:
             raise ValueError(f"Corrupt GIF frame size {crop_w}x{crop_h} exceeds sheet {sheet_w}x{sheet_h}")
         x, y = int(min(f.x, f.x + width)), int(min(f.y, f.y + height))
         if x >= sheet_w or y >= sheet_h or x + crop_w <= 0 or y + crop_h <= 0:
-            raise ValueError(f"Corrupt GIF frame at {x},{y} is outside the {sheet_w}x{sheet_h} sheet")
+            # Real textures may list a few frames more than the sheet has room for: leave those out
+            outside = outside or f"Corrupt GIF frame at {x},{y} is outside the {sheet_w}x{sheet_h} sheet"
+            continue
         frame_pixels += crop_w * crop_h
         # Quarter turns, clockwise like RePKG's ImageSharp Rotate; Pillow rotates counter-clockwise.
         angle = math.atan2((height > 0) - (height < 0), (width > 0) - (width < 0))
@@ -564,6 +567,8 @@ def _plan_gif(info: TexInfo) -> dict[int, list[tuple]]:
         duration = round(f.frametime * 100) * 10  # GIF delays are in centiseconds
         plan[f.image_id].append((idx, (x, y, x + crop_w, y + crop_h), degrees, duration))
 
+    if outside and not any(plan.values()):
+        raise ValueError(outside)
     limit = min(max(MIN_FRAME_PIXELS, sum(w * h for w, h in sizes.values())), MAX_FRAME_PIXELS)
     if frame_pixels > limit:
         raise ValueError(f"Animation is too big: {len(info.frames)} frames add up to {frame_pixels} of {limit} pixels")

@@ -442,6 +442,9 @@ class HostileTexTest(TempDirCase):
             with self.subTest(x=x, y=y):
                 self.assert_rejected(self.gif([(0, 0.1, x, y, 4, 0, 0, 4)]), "outside the 4x4 sheet", f"off{n}")
         self.assertEqual(len(self.extract(self.gif([(0, 0.1, 3, 3, 4, 0, 0, 4)]), "partly")), 2)
+        # Like the texture of RePKG's issue #18: more frames listed than the sheet has room for
+        extra = self.gif([(0, 0.1, 0, 0, 2, 0, 0, 4), (0, 0.1, 2, 0, 2, 0, 0, 4), (0, 0.1, 0, 4, 2, 0, 0, 4)])
+        self.assertEqual([p.suffix for p in self.extract(extra, "extra")], [".png", ".gif"])
 
     @unittest.skipUnless(tp.HAS_PILLOW, "Pillow not installed")
     def test_embedded_sheet(self):
