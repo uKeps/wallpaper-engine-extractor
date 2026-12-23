@@ -27,6 +27,18 @@ Releases: bump `assets/version_info.txt` in a PR, then push a `v*` tag. That fil
 
 Pillow and tkinterdnd2 are both listed in `requirements.txt`, but the app must keep working without them. Every use is behind a `HAS_PILLOW` / `HAS_DND` guard with a real fallback: hand-built BMP output in `wallpaper_engine_extractor/tex_parser.py`, plain `tk.Tk` in `wallpaper_engine_extractor/gui.py`. An unguarded import of either one silently breaks the no-dependencies install path that the README promises (`test-minimal` catches it).
 
+## An extraction leaves nothing half-done
+
+`extract_package` and `extract_video_file` write into a temporary folder (`.wee-…`, in or next to the output) and move the result into place at the end. A failure, Ctrl-C or a closed window therefore leaves the output folder as it was. To cancel a running extraction, raise from `log_callback`: nothing in `wallpaper_engine_extractor/extractor.py` may call it inside a `try` that swallows exceptions.
+
+The last thing written to an output folder is `.wallpaper-extractor.json`: which wallpaper the folder belongs to, from which file and with which options. `plan_outputs` reads it to keep two wallpapers with the same title apart, and `is_extracted` to skip what is already there. It is hidden on Windows, where a hidden file can't be written over, only replaced: a test that changes it deletes it first. Run the suite on Windows after touching anything the app writes.
+
+Wallpapers come from the Workshop, so every size read from a file is checked against a limit before memory or disk is spent on it (`MAX_*` in `extractor.py` and `tex_parser.py`). A new format or field needs its limit and a test with a hostile value.
+
+## One network request, and only from the window
+
+The app goes online for one thing: `wallpaper_engine_extractor/updater.py` asks GitHub which release is the latest, and `gui.main()` starts that check when the window opens. The README promises users nothing else is sent, so don't add another request without changing that promise. The command line stays offline. So do the tests: `App()` alone never checks, only `gui.main()` does, and a test that needs a result patches `updater.newer_version`.
+
 ## Packaging
 
 `.\build.ps1` produces `dist\WallpaperExtractor.exe` (PyInstaller, onefile, windowed, about 17 MB). Python, Tk, Pillow and the `tkdnd` Tcl package are all bundled in.

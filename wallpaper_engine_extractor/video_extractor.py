@@ -8,11 +8,21 @@ of the Steam Workshop folder into the chosen output location.
 import shutil
 from pathlib import Path
 
+from wallpaper_engine_extractor.extractor import (
+    find_clashes,
+    output_marker,
+    publish,
+    resolve_output_dir,
+    staging_folder,
+)
+
 SUPPORTED_VIDEO_EXTENSIONS = {".mp4", ".webm"}
 
 
 def extract_video_file(video_path: Path, output_dir: Path | None = None, log_callback=None) -> Path:
     """Copy a Wallpaper Engine video wallpaper into the output directory.
+
+    A copy that fails or is interrupted leaves nothing behind, and raising from log_callback cancels it.
 
     Args:
         video_path: Path to the .mp4 or .webm file.
@@ -29,19 +39,23 @@ def extract_video_file(video_path: Path, output_dir: Path | None = None, log_cal
         raise ValueError(f"Unsupported video format: {video_path.suffix}")
 
     output_dir = video_path.parent if output_dir is None else Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    dest = resolve_output_dir(output_dir)
+    log = log_callback or print
 
-    def log(msg: str):
-        if log_callback:
-            log_callback(msg)
-        else:
-            print(msg)
+    name = video_path.name
+    if (dest / name).resolve() == video_path.resolve():
+        # No marker here: this is Steam's own folder
+        log(f"Video wallpaper already in output location: {name}")
+        return output_dir / name
 
-    destination = output_dir / video_path.name
-    if destination.resolve() == video_path.resolve():
-        log(f"Video wallpaper already in output location: {video_path.name}")
-    else:
-        log(f"Copying video wallpaper: {video_path.name}...")
-        shutil.copy2(video_path, destination)
-
-    return destination
+    log(f"Copying video wallpaper: {name}...")
+    marker = output_marker(video_path)
+    with staging_folder(dest) as stage:
+        shutil.copy2(video_path, stage / name)
+        clashes = find_clashes(dest, [name], video_path)
+        if clashes:
+            raise ValueError(f"Can't save {name}: {clashes[name]}")
+        # Logged before the move: after it, a log_callback that raises could no longer undo the copy
+        log(f"Saved 1 file(s) to {output_dir}")
+        publish(stage, dest, [name], {**marker, "complete": True})
+    return output_dir / name

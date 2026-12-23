@@ -7,14 +7,20 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
+import webbrowser
+from collections import Counter
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 from urllib.parse import unquote, urlparse
 
-from wallpaper_engine_extractor.extractor import extract_package, wallpaper_output_name
-from wallpaper_engine_extractor.steam_finder import find_wallpaper_assets, wallpaper_from_folder
+from wallpaper_engine_extractor import updater
+from wallpaper_engine_extractor.extractor import (
+    NothingToExtract, extract_package, failure_reason, is_extracted, plan_outputs,
+)
+from wallpaper_engine_extractor.steam_finder import PACKAGE_EXTENSIONS, find_wallpaper_assets, wallpaper_from_folder
 from wallpaper_engine_extractor.tex_parser import HAS_PILLOW, extract_tex_file
 from wallpaper_engine_extractor.theme import (
     ACCENT_COLOR, BG_COLOR, BORDER_COLOR, ERROR_COLOR, LOG_BG, MONO_FONT, PRIMARY_COLOR, PRIMARY_TEXT,
@@ -22,7 +28,7 @@ from wallpaper_engine_extractor.theme import (
     enable_dpi_awareness, font, init_scale, px, rounded, rounded_photo, style_title_bar, upload_icon,
 )
 from wallpaper_engine_extractor.video_extractor import SUPPORTED_VIDEO_EXTENSIONS, extract_video_file
-from wallpaper_engine_extractor.wallpaper_browser import WallpaperBrowserDialog, _load_thumbnail
+from wallpaper_engine_extractor.wallpaper_browser import WallpaperBrowserDialog, _fit_text, _load_thumbnail
 
 # Try to import tkinterdnd2 for drag-and-drop support (optional)
 try:
@@ -33,14 +39,14 @@ except ImportError:
     TkinterDnD = None
     HAS_DND = False
 
-SUPPORTED_INPUT_EXTENSIONS = (".pkg", ".tex", *SUPPORTED_VIDEO_EXTENSIONS)
+SUPPORTED_INPUT_EXTENSIONS = (*PACKAGE_EXTENSIONS, ".tex", *SUPPORTED_VIDEO_EXTENSIONS)
 CONTENT_WIDTH = 440  # every block is this wide, so the drawn shapes have a known size
 DROP_ZONE_FULL_HEIGHT = 184
 DROP_ZONE_COMPACT_HEIGHT = 122
 THUMB_SIZE = (80, 45)
-BATCH_ROW_HEIGHT = 31
-BATCH_MAX_VISIBLE_ROWS = 4
-BATCH_ROWS_WITH_LOG = 3
+BATCH_MAX_VISIBLE_ROWS = 3
+BATCH_ROWS_WITH_LOG = 2
+CLOSE_TIMEOUT = 30  # seconds a closed window waits for the extraction to clean up after itself
 
 
 def resource_path(relative: str) -> Path:
@@ -181,7 +187,7 @@ def parse_drop_data(raw: str, splitlist=None) -> list[Path]:
 def resolve_input_paths(raw_paths, allow_drop_hint: bool = True) -> tuple[list[Path], list[tuple[Path, str]]]:
     """Resolve dropped or picked files/folders into deduplicated extractable asset paths.
 
-    Accepts individual .pkg/.tex/.mp4/.webm files, wallpaper folders (or project.json/preview inside
+    Accepts individual .pkg/.mpkg/.tex/.mp4/.webm files, wallpaper folders (or project.json/preview inside
     one), and parent directories containing multiple wallpaper folders or loose .tex files.
     Returns (valid_paths, skipped) where each skipped entry is (path, human_reason).
     """
@@ -199,11 +205,12 @@ def resolve_input_paths(raw_paths, allow_drop_hint: bool = True) -> tuple[list[P
 
     for raw in raw_paths:
         path = Path(raw)
-        if path.is_dir():
-            has_project = (path / "project.json").is_file()
+        # os.path.isfile() and isdir(): unlike Path's, they never raise on a folder without permission
+        if os.path.isdir(path):
+            has_project = os.path.isfile(path / "project.json")
             if not has_project:
                 try:
-                    has_project = any(p.is_file() and p.name.casefold() == "project.json" for p in path.iterdir())
+                    has_project = any(os.path.isfile(p) and p.name.casefold() == "project.json" for p in path.iterdir())
                 except OSError:
                     has_project = False
             if has_project:
@@ -230,11 +237,11 @@ def resolve_input_paths(raw_paths, allow_drop_hint: bool = True) -> tuple[list[P
 
             try:
                 direct_videos = sorted(
-                    p for p in path.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
+                    p for p in path.iterdir() if os.path.isfile(p) and p.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
                 )
-                loose_tex = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() == ".tex")
+                loose_tex = sorted(p for p in path.rglob("*") if p.suffix.lower() == ".tex" and os.path.isfile(p))
             except OSError as e:
-                skipped.append((path, f"Could not read '{path.name}': {e}"))
+                skipped.append((path, f"Could not read '{path.name}': {e.strerror or e}"))
                 continue
             if direct_videos or loose_tex:
                 for asset in (*direct_videos, *loose_tex):
@@ -247,7 +254,7 @@ def resolve_input_paths(raw_paths, allow_drop_hint: bool = True) -> tuple[list[P
             add_valid(path)
             continue
 
-        wallpaper = wallpaper_from_folder(path.parent) if (path.parent / "project.json").is_file() else None
+        wallpaper = wallpaper_from_folder(path.parent) if os.path.isfile(path.parent / "project.json") else None
         if wallpaper and wallpaper.asset_path:
             add_valid(wallpaper.asset_path)
         elif wallpaper and wallpaper.wp_type in ("web", "application"):
@@ -259,32 +266,10 @@ def resolve_input_paths(raw_paths, allow_drop_hint: bool = True) -> tuple[list[P
             skipped.append((
                 path,
                 f"'{path.name}' is not a supported wallpaper file.\n"
-                f"{hint_action} .pkg, .tex, .mp4 or .webm files.",
+                f"{hint_action} .pkg, .mpkg, .tex, .mp4 or .webm files.",
             ))
 
     return valid, skipped
-
-
-def plan_batch_outputs(inputs: list[Path], output_root: Path) -> list[tuple[Path, Path]]:
-    """Assign each input its own collision-free subfolder under output_root (case-insensitive)."""
-    used: set[str] = set()
-    jobs: list[tuple[Path, Path]] = []
-    for input_path in inputs:
-        base = wallpaper_output_name(input_path)
-        name = base
-        if name.casefold() in used:
-            parent_tag = input_path.parent.name
-            candidate = f"{base} ({parent_tag})" if parent_tag and parent_tag.casefold() != base.casefold() else ""
-            if candidate and candidate.casefold() not in used:
-                name = candidate
-            else:
-                n = 2
-                while f"{base} ({n})".casefold() in used:
-                    n += 1
-                name = f"{base} ({n})"
-        used.add(name.casefold())
-        jobs.append((input_path, output_root / name))
-    return jobs
 
 
 def get_default_output_dir() -> Path:
@@ -358,21 +343,36 @@ def open_folder(path: Path | None):
 
 def _fit(text: str, font_spec, width: int) -> str:
     """text cut with an ellipsis to fit width pixels."""
-    if width <= 0:
-        return "\u2026"
-    f = tkfont.Font(font=font_spec)
-    if f.measure(text) <= width:
-        return text
-    while text and f.measure(text + "\u2026") > width:
-        text = text[:-1]
-    return text.rstrip() + "\u2026"
+    return _fit_text(text, tkfont.Font(font=font_spec), width)
+
+
+def _wallpaper_display(wallpaper) -> tuple[str, str, object]:
+    return wallpaper.title, f"{wallpaper.wp_type.capitalize()} \u00b7 {wallpaper.asset_path.name}", wallpaper
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}{'' if n == 1 else 's'}"
+
+
+def _outcome_status(paths: list[Path] | None, note: str | None) -> tuple[str, str]:
+    """(text, color) for how one wallpaper went.
+
+    paths and no note: extracted; paths and a note: extracted, but not everything; [] and a note:
+    nothing in it to extract; None and a note: failed; None and no note: it was already extracted.
+    """
+    if paths:
+        text = _count(len(paths), "file")
+        return (f"{text}, {note}", WARNING_COLOR) if note else (text, ACCENT_COLOR)
+    if paths is not None:
+        return note or "Nothing to extract", WARNING_COLOR
+    return (f"Failed: {note}", ERROR_COLOR) if note else ("Already extracted", TEXT_MUTED)
 
 
 def _input_display(path: Path):
     """Return (title, detail, wallpaper_info_or_none) for a resolved input path."""
-    wallpaper = wallpaper_from_folder(path.parent) if (path.parent / "project.json").is_file() else None
+    wallpaper = wallpaper_from_folder(path.parent) if os.path.isfile(path.parent / "project.json") else None
     if wallpaper and path == wallpaper.asset_path:
-        return wallpaper.title, f"{wallpaper.wp_type.capitalize()} \u00b7 {path.name}", wallpaper
+        return _wallpaper_display(wallpaper)
     return path.name, f"in {path.parent.name}", wallpaper
 
 
@@ -418,7 +418,7 @@ class App(*_APP_BASES):
         # State
         self._main_thread = threading.current_thread()
         self._ui_queue: queue.SimpleQueue = queue.SimpleQueue()
-        self._polling = False
+        self._poll_id = None  # the pending _poll_ui_queue, if any
         self._run_id = 0
         self._cancel_event = threading.Event()
         self.input_paths: list[Path] = []
@@ -429,15 +429,19 @@ class App(*_APP_BASES):
         self.extracting = None  # input string (single) or tuple[Path, ...] (batch) of current/last run
         self.result_dir = None
         self._syncing_var = False
+        self._has_result = False
         self._run_completed = False
         self._skip_notice = ""
         self._single_detail_raw = ""
         self._single_text_width = px(CONTENT_WIDTH - 90)
-        self._display_cache: dict[str, tuple[str, str, object]] = {}
-        self._item_status: dict[str, tuple[str, str]] = {}
-        self._batch_row_labels: dict[str, tk.Label] = {}
-        self._batch_row_frames: dict[str, tk.Frame] = {}
-        self._batch_remove_btns: list[tk.Label] = []
+        self._display_cache: dict[Path, tuple[str, str, object]] = {}
+        self._item_status: dict[Path, tuple[str, str]] = {}  # rows without one are "Ready"
+        self._titles: dict[Path, str] = {}  # queue titles, told apart when two are the same
+        self._batch_result = None  # (output root, outcomes) of the batch the queue is showing
+        self._batch_drawn = range(0)  # positions of the queue rows on the canvas now
+        self._batch_hover = self._batch_pressed = None  # paths whose "x" is under the pointer / was pressed
+        self._worker = None  # extraction thread of the current or last run
+        self._closing = threading.Event()
 
         self.create_widgets()
         style_title_bar(self)
@@ -462,21 +466,36 @@ class App(*_APP_BASES):
         widget.dnd_bind("<<DropLeave>>", lambda e: self.highlight_drop_zone(False))
 
     def _on_close(self):
+        if self._closing.is_set():
+            return
         if self.is_running:
             if not messagebox.askyesno(
                 "Extraction in progress",
-                "Extraction is still running. Stop after the current file and close?",
+                "Extraction is still running. Stop and close?\n\n"
+                "The wallpaper being extracted is discarded; the finished ones are kept.",
             ):
                 return
+            self._closing.set()  # makes the extraction stop at its next log message
             self._cancel_event.set()
-        self.destroy()
+            self.withdraw()
+            self._destroy_when_stopped(time.monotonic() + CLOSE_TIMEOUT)
+        else:
+            self.destroy()
+
+    def _destroy_when_stopped(self, deadline: float):
+        """Close once the extraction has removed its temporary folder, which the process ending would leave."""
+        if self._worker is not None and self._worker.is_alive() and time.monotonic() < deadline:
+            self.after(50, self._destroy_when_stopped, deadline)
+        else:
+            self.destroy()
 
     def _on_return(self, _event=None):
+        """Enter presses the primary button."""
         if self.is_running:
             return
-        if self._run_completed and self.result_dir and self.result_dir.exists():
+        if self.btn_open.winfo_manager():
             open_folder(self.result_dir)
-        elif self.input_paths:
+        elif self.btn_run.variant == "primary":
             self.start_extraction()
 
     def _on_mousewheel(self, event):
@@ -488,27 +507,32 @@ class App(*_APP_BASES):
         if target is None:
             return
         if self.batch_card.winfo_manager() and _is_descendant(target, self.batch_card):
-            if self.batch_canvas.yview() != (0.0, 1.0):
-                self.batch_canvas.yview_scroll(units, "units")
+            self._scroll_batch("scroll", units, "units")
         elif self.log_visible and _is_descendant(target, self.log_frame):
             self.log_text.yview_scroll(units, "units")
 
     def _on_setting_changed(self, *_):
-        if self.is_running or not self._run_completed or not self.input_paths:
+        if self.is_running or not self._has_result or not self.input_paths:
             return
+        self._reset_results()
+        self.show_input()
+
+    def _reset_results(self):
+        """Forget how the last run went: every queued wallpaper is "Ready" again."""
+        self._item_status.clear()
+        self._batch_result = None
+        self._has_result = False
         self._run_completed = False
         self.result_dir = None
-        self._item_status = {_path_key(p): ("Ready", TEXT_MUTED) for p in self.input_paths}
-        self.show_input()
+        self.batch_canvas.yview_moveto(0)
 
     def _on_input_var_write(self, *_):
         if self._syncing_var:
             return
         value = self.input_path_var.get().strip()
         self.input_paths = [Path(value)] if value else []
-        self._item_status.clear()
         self._skip_notice = ""
-        self._run_completed = False
+        self._reset_results()
         self.show_input()
 
     def _sync_input_var(self):
@@ -524,19 +548,24 @@ class App(*_APP_BASES):
             self._syncing_var = False
 
     def _cached_display(self, path: Path):
-        key = _path_key(path)
-        if key not in self._display_cache:
-            self._display_cache[key] = _input_display(path)
-        return self._display_cache[key]
+        if path not in self._display_cache:
+            self._display_cache[path] = _input_display(path)
+        return self._display_cache[path]
 
     def create_widgets(self):
         self._style_widgets()
         main = self.main_frame = tk.Frame(self, bg=BG_COLOR, padx=px(28), pady=px(24))
         main.pack(fill="both", expand=True)
 
+        header = tk.Frame(main, bg=BG_COLOR)
+        header.pack(fill="x")
         tk.Label(
-            main, text="Wallpaper Engine Extractor", font=font(14, "semibold"), bg=BG_COLOR, fg=TEXT_COLOR
-        ).pack(anchor="w")
+            header, text="Wallpaper Engine Extractor", font=font(14, "semibold"), bg=BG_COLOR, fg=TEXT_COLOR
+        ).pack(side="left")
+        # Packed by show_update() once a newer release is found
+        self.btn_update = ModernButton(header, "", self.open_update, "accent", size=9, padx=10, pady=3)
+        # Its height is reserved from the start, so the window doesn't jump when it appears
+        tk.Frame(header, bg=BG_COLOR, height=self.btn_update.winfo_reqheight()).pack(side="right")
         tk.Label(
             main, text="Get the image or video out of any wallpaper.", font=font(10), bg=BG_COLOR, fg=TEXT_MUTED
         ).pack(anchor="w", pady=(px(2), px(16)))
@@ -569,9 +598,9 @@ class App(*_APP_BASES):
             widget.bind("<Button-1>", lambda e: self.browse_input())
             widget.configure(cursor="hand2")
         hint_text = (
-            "Steam Workshop folders, or .pkg, .tex, .mp4 and .webm files"
+            "Steam Workshop folders, or .pkg, .mpkg, .tex, .mp4 and .webm files"
             if self._dnd_active else
-            "Pick from Steam, or browse .pkg, .tex, .mp4 and .webm files"
+            "Pick from Steam, or browse .pkg, .mpkg, .tex, .mp4 and .webm files"
         )
         self.hint = tk.Label(main, text=hint_text, font=font(9), bg=BG_COLOR, fg=TEXT_MUTED)
         self.hint.pack(anchor="w", pady=(px(8), 0))
@@ -611,22 +640,27 @@ class App(*_APP_BASES):
 
         batch_list_wrap = tk.Frame(self.batch_card, bg=SURFACE_COLOR, padx=px(8), pady=px(4))
         batch_list_wrap.pack(fill="x")
+        # Rows are drawn on the canvas, and only the ones in view: with a widget per row, about 1,400
+        # queued wallpapers pass X11's 32,767 px window limit and the app dies.
+        self._row_title_font = tkfont.Font(self, font=font(9, "semibold"))
+        self._row_status_font = tkfont.Font(self, font=font(8))
+        self._row_remove_font = tkfont.Font(self, font=font(11))
+        self._row_status_y = px(5) + self._row_title_font.metrics("linespace") + px(1)
+        self._row_pitch = self._row_status_y + self._row_status_font.metrics("linespace") + px(5)
+        self._row_remove_width = self._row_remove_font.measure("\u00d7") + px(16)
         # width=1 so batch_card follows drop_zone's exact width and never widens when scrollbar appears
         self.batch_canvas = tk.Canvas(
-            batch_list_wrap, width=1, height=px(BATCH_ROW_HEIGHT * 2),
+            batch_list_wrap, width=1, height=self._row_pitch * 2, yscrollincrement=self._row_pitch,
             bg=SURFACE_COLOR, highlightthickness=0, bd=0
         )
         self.batch_scrollbar = ttk.Scrollbar(
-            batch_list_wrap, orient="vertical", command=self.batch_canvas.yview, style="Batch.Vertical.TScrollbar"
+            batch_list_wrap, orient="vertical", command=self._scroll_batch, style="Batch.Vertical.TScrollbar"
         )
-        self.batch_items_frame = tk.Frame(self.batch_canvas, bg=SURFACE_COLOR)
-        self._batch_window = self.batch_canvas.create_window((0, 0), window=self.batch_items_frame, anchor="nw")
-        self.batch_items_frame.bind(
-            "<Configure>", lambda e: self.batch_canvas.configure(scrollregion=self.batch_canvas.bbox("all"))
-        )
-        self.batch_canvas.bind(
-            "<Configure>", lambda e: self.batch_canvas.itemconfigure(self._batch_window, width=e.width)
-        )
+        self.batch_canvas.bind("<Configure>", lambda e: self._render_batch())
+        self.batch_canvas.bind("<Motion>", self._on_batch_pointer)
+        self.batch_canvas.bind("<Leave>", self._on_batch_pointer)
+        self.batch_canvas.bind("<Button-1>", self._on_batch_press)
+        self.batch_canvas.bind("<ButtonRelease-1>", self._on_batch_release)
         self.batch_canvas.pack(side="left", fill="x", expand=True)
 
         def on_batch_scroll(first, last):
@@ -694,6 +728,33 @@ class App(*_APP_BASES):
         self.btn_open = ModernButton(footer, "Open folder", lambda: open_folder(self.result_dir), "primary")
         self.show_input()
 
+    def check_for_update(self) -> threading.Thread:
+        """Ask GitHub for a newer release without holding up the window; finding one shows the update button."""
+        from wallpaper_engine_extractor.__main__ import package_version  # that module is what launches this one
+
+        found = []  # filled by the thread; only poll(), on the main thread, touches Tk
+        thread = threading.Thread(
+            target=lambda: found.append(updater.newer_version(package_version())), daemon=True
+        )
+        thread.start()
+
+        def poll():
+            if thread.is_alive():
+                self.after(100, poll)
+            elif found and found[0]:
+                self.show_update(found[0])
+
+        self.after(100, poll)
+        return thread
+
+    def show_update(self, version: str):
+        self.btn_update.restyle(f"Update to {version}")
+        self.btn_update.pack(side="right")
+
+    def open_update(self):
+        # The exe is its own installer, so download the new one; from source there is only the release page
+        webbrowser.open(updater.EXE_DOWNLOAD if getattr(sys, "frozen", False) else updater.RELEASE_PAGE)
+
     def _style_widgets(self):
         style = ttk.Style()
         style.theme_use("clam")
@@ -734,20 +795,35 @@ class App(*_APP_BASES):
             )
             style.map(sb_name, background=[("active", TEXT_MUTED)])
 
-    def _set_single_status(self, text: str, color: str):
-        """Update single-card status and re-fit detail so nothing ever overflows into the x button."""
+    def _set_single_status(self, text: str, color: str, alone: bool = False):
+        """Update single-card status and re-fit detail so nothing ever overflows into the x button.
+
+        alone gives the status the whole line, hiding the detail.
+        """
+        room = self._single_text_width - px(10)
+        text = text if alone else f"\u00b7 {text}"
+        text = _fit(text, self.status_label["font"], room if alone else room - px(40))
         self.status_label.configure(text=text, fg=color)
-        status_w = tkfont.Font(font=self.status_label["font"]).measure(text) + px(10)
-        detail_budget = max(px(40), self._single_text_width - status_w)
-        self.input_detail.configure(text=_fit(self._single_detail_raw, self.input_detail["font"], detail_budget))
+        self.status_label.pack_configure(padx=(0 if alone else px(6), 0))
+        status_w = tkfont.Font(font=self.status_label["font"]).measure(text)
+        detail = "" if alone else _fit(self._single_detail_raw, self.input_detail["font"], room - status_w)
+        self.input_detail.configure(text=detail)
+
+    def _set_batch_status(self, text: str, color: str):
+        """Update the queue header's status, cut so it can never push the Clear button out."""
+        room = (
+            px(CONTENT_WIDTH - 2 * 14 - 6) - self.batch_title.winfo_reqwidth()
+            - self.btn_clear_batch.winfo_reqwidth() - px(8)
+        )
+        self.batch_status.configure(text=_fit(f"\u00b7 {text}", self.batch_status["font"], room), fg=color)
 
     def _update_batch_canvas_height(self):
-        self.batch_items_frame.update_idletasks()
-        children = self.batch_items_frame.winfo_children()
+        count = len(self.input_paths)
         cap = BATCH_ROWS_WITH_LOG if self.log_visible else BATCH_MAX_VISIBLE_ROWS
-        visible = min(len(children), cap)
-        height = sum(c.winfo_reqheight() for c in children[:visible]) if visible else px(BATCH_ROW_HEIGHT)
-        self.batch_canvas.configure(height=height)
+        self.batch_canvas.configure(
+            height=min(count, cap) * self._row_pitch, scrollregion=(0, 0, 1, count * self._row_pitch)
+        )
+        self._render_batch()
 
     def _clamp_window_to_screen(self):
         """Shift window upward if expanding batch/log would push the footer below the screen bottom."""
@@ -762,60 +838,85 @@ class App(*_APP_BASES):
         except tk.TclError:
             pass
 
-    def _rebuild_batch_rows(self):
-        for child in self.batch_items_frame.winfo_children():
-            child.destroy()
-        self._batch_row_labels.clear()
-        self._batch_row_frames.clear()
-        self._batch_remove_btns.clear()
-
-        # Disambiguate duplicate display titles in the queue list
+    def _name_rows(self):
+        """Work out the title of every queue row, telling apart the ones with the same title."""
         titles = [self._cached_display(p)[0] for p in self.input_paths]
-        title_counts: dict[str, int] = {}
-        for t in titles:
-            title_counts[t.casefold()] = title_counts.get(t.casefold(), 0) + 1
+        counts = Counter(t.casefold() for t in titles)
+        self._titles = {
+            path: f"{title} ({path.parent.name})" if counts[title.casefold()] > 1 and path.parent.name else title
+            for path, title in zip(self.input_paths, titles)
+        }
 
-        title_width = px(CONTENT_WIDTH - 170)
-        for path, raw_title in zip(self.input_paths, titles):
-            key = _path_key(path)
-            display_title = (
-                f"{raw_title} ({path.parent.name})"
-                if title_counts[raw_title.casefold()] > 1 and path.parent.name
-                else raw_title
+    def _batch_width(self) -> int:
+        width = self.batch_canvas.winfo_width()
+        # A hidden window reports a width of 1: use what the card leaves for the list
+        return width if width > 1 else px(CONTENT_WIDTH) - 2 * px(8) - 2
+
+    def _render_batch(self):
+        """Redraw the queue rows in view, plus one above and one below."""
+        canvas, pitch = self.batch_canvas, self._row_pitch
+        canvas.delete("all")
+        top = canvas.canvasy(0)
+        first = max(0, int(top // pitch) - 1)
+        last = min(len(self.input_paths), int((top + canvas.winfo_reqheight()) // pitch) + 2)
+        self._batch_drawn = range(first, last)
+        width = self._batch_width()
+        for pos in self._batch_drawn:
+            path, y = self.input_paths[pos], pos * pitch
+            status, color = self._item_status.get(path, ("Ready", TEXT_MUTED))
+            canvas.create_text(
+                px(6), y + px(5), anchor="nw", font=self._row_title_font, fill=TEXT_COLOR,
+                text=_fit_text(self._titles[path], self._row_title_font, width - px(6) - self._row_remove_width),
             )
-            row = tk.Frame(self.batch_items_frame, bg=SURFACE_COLOR, padx=px(6), pady=px(4))
-            row.pack(fill="x")
-            self._batch_row_frames[key] = row
-
-            # Pack right-aligned controls BEFORE title so status and `x` never clip
-            rm_btn = tk.Label(
-                row, text="\u00d7", font=font(11), bg=SURFACE_COLOR, fg=TEXT_MUTED,
-                padx=px(4), cursor="hand2"
+            canvas.create_text(
+                px(6), y + self._row_status_y, anchor="nw", font=self._row_status_font, fill=color,
+                text=_fit_text(status, self._row_status_font, width - 2 * px(6)),
             )
-            rm_btn.pack(side="right")
-            rm_btn.bind("<Enter>", lambda e, w=rm_btn: not self.is_running and w.configure(fg=TEXT_COLOR))
-            rm_btn.bind("<Leave>", lambda e, w=rm_btn: w.configure(fg=STRONG_BORDER if self.is_running else TEXT_MUTED))
-
-            def on_rm_release(e, p=path, w=rm_btn):
-                if not self.is_running and self.winfo_containing(e.x_root, e.y_root) is w:
-                    self.remove_input(p)
-
-            rm_btn.bind("<ButtonRelease-1>", on_rm_release)
-            self._batch_remove_btns.append(rm_btn)
-
-            status_text, status_fg = self._item_status.get(key, ("Ready", TEXT_MUTED))
-            status_lbl = tk.Label(row, text=status_text, font=font(8), bg=SURFACE_COLOR, fg=status_fg)
-            status_lbl.pack(side="right", padx=(px(6), px(4)))
-            self._batch_row_labels[key] = status_lbl
-
-            title_lbl = tk.Label(
-                row, text=_fit(display_title, font(9, "semibold"), title_width),
-                font=font(9, "semibold"), bg=SURFACE_COLOR, fg=TEXT_COLOR, anchor="w"
+            if self.is_running:
+                remove_color = STRONG_BORDER
+            else:
+                remove_color = TEXT_COLOR if path == self._batch_hover else TEXT_MUTED
+            canvas.create_text(
+                width - self._row_remove_width // 2, y + self._row_status_y // 2 + px(1),
+                text="\u00d7", font=self._row_remove_font, fill=remove_color,
             )
-            title_lbl.pack(side="left", fill="x", expand=True)
 
-        self._update_batch_canvas_height()
-        self.batch_canvas.yview_moveto(0)
+    def _scroll_batch(self, *args):
+        """Every scroll of the queue goes through here: moves the view like canvas.yview, then draws it."""
+        if self.batch_canvas.yview() != (0.0, 1.0):
+            self.batch_canvas.yview(*args)
+            self._render_batch()
+
+    def _scroll_row_into_view(self, pos: int):
+        top, height = self.batch_canvas.canvasy(0), self.batch_canvas.winfo_reqheight()
+        row_top, total = pos * self._row_pitch, len(self.input_paths) * self._row_pitch
+        if row_top < top:
+            self._scroll_batch("moveto", row_top / total)
+        elif row_top + self._row_pitch > top + height:
+            self._scroll_batch("moveto", (row_top + self._row_pitch - height) / total)
+
+    def _remove_button_at(self, event) -> Path | None:
+        """The queued wallpaper whose "x" is under the pointer, None while extracting."""
+        width = self._batch_width()
+        if self.is_running or not width - self._row_remove_width <= event.x < width:
+            return None
+        pos, offset = divmod(int(self.batch_canvas.canvasy(event.y)), self._row_pitch)
+        # The status line below the "x" runs under it, and isn't part of the button
+        return self.input_paths[pos] if 0 <= pos < len(self.input_paths) and offset < self._row_status_y else None
+
+    def _on_batch_pointer(self, event):
+        hover = None if event.type == tk.EventType.Leave else self._remove_button_at(event)
+        if hover != self._batch_hover:
+            self._batch_hover = hover
+            self.batch_canvas.configure(cursor="hand2" if hover else "")
+            self._render_batch()
+
+    def _on_batch_press(self, event):
+        self._batch_pressed = self._remove_button_at(event)
+
+    def _on_batch_release(self, event):
+        if self._batch_pressed and self._batch_pressed == self._remove_button_at(event):
+            self.remove_input(self._batch_pressed)
 
     def _set_drop_zone_compact(self, compact: bool):
         if self.upload_icon_label is not None:
@@ -836,9 +937,8 @@ class App(*_APP_BASES):
             self.btn_change_output.restyle(variant="disabled")
             self.btn_clear_single.restyle(variant="disabled")
             self.btn_clear_batch.restyle("Clear", "disabled")
-            for rm_btn in self._batch_remove_btns:
-                if rm_btn.winfo_exists():
-                    rm_btn.configure(cursor="", fg=STRONG_BORDER)
+            self._batch_hover = None
+            self.batch_canvas.configure(cursor="")
         else:
             count = len(self.input_paths)
             self.btn_steam.restyle(variant="secondary" if count else "primary")
@@ -846,13 +946,12 @@ class App(*_APP_BASES):
             self.btn_change_output.restyle(variant="ghost")
             self.btn_clear_single.restyle(variant="ghost")
             self.btn_clear_batch.restyle("Clear", "ghost")
-            for rm_btn in self._batch_remove_btns:
-                if rm_btn.winfo_exists():
-                    rm_btn.configure(cursor="hand2", fg=TEXT_MUTED)
+        self._render_batch()  # the "x" of each row follows too
 
     def show_input(self):
         count = len(self.input_paths)
         self._set_drop_zone_compact(count >= 2)
+        self._name_rows()
         if count == 1:
             self.batch_card.pack_forget()
             path = self.input_paths[0]
@@ -867,15 +966,15 @@ class App(*_APP_BASES):
             self._single_text_width = px(CONTENT_WIDTH - 68 - (THUMB_SIZE[0] + 12 if self.preview_photo else 0))
             self._single_detail_raw = detail
             self.input_title.configure(text=_fit(title, self.input_title["font"], self._single_text_width))
-            ready_text = f"\u00b7 Ready ({self._skip_notice})" if self._skip_notice else "\u00b7 Ready"
+            ready_text = f"Ready ({self._skip_notice})" if self._skip_notice else "Ready"
             self._set_single_status(ready_text, WARNING_COLOR if self._skip_notice else TEXT_MUTED)
             self.file_card.pack(pady=(px(14), 0), after=self.hint)
         elif count >= 2:
             self.file_card.pack_forget()
             self.batch_title.configure(text=f"{count} wallpapers")
-            ready_text = f"\u00b7 Ready ({self._skip_notice})" if self._skip_notice else "\u00b7 Ready"
-            self.batch_status.configure(text=ready_text, fg=WARNING_COLOR if self._skip_notice else TEXT_MUTED)
-            self._rebuild_batch_rows()
+            ready_text = f"Ready ({self._skip_notice})" if self._skip_notice else "Ready"
+            self._set_batch_status(ready_text, WARNING_COLOR if self._skip_notice else TEXT_MUTED)
+            self._update_batch_canvas_height()
             self.batch_card.pack(fill="x", pady=(px(14), 0), after=self.hint)
         else:
             self.file_card.pack_forget()
@@ -917,24 +1016,25 @@ class App(*_APP_BASES):
         if self.is_running:
             return
         self.input_paths = []
-        self._item_status.clear()
         self._skip_notice = ""
-        self._run_completed = False
-        self.result_dir = None
+        self._reset_results()
         self._sync_input_var()
         self.show_input()
 
     def remove_input(self, path: Path):
         if self.is_running:
             return
-        target = _path_key(path)
-        self.input_paths = [p for p in self.input_paths if _path_key(p) != target]
-        self._item_status = {_path_key(p): ("Ready", TEXT_MUTED) for p in self.input_paths}
+        self.input_paths = [p for p in self.input_paths if p != path]
+        self._item_status.pop(path, None)
         self._skip_notice = ""
-        self._run_completed = False
-        self.result_dir = None
         self._sync_input_var()
+        log_visible = self.log_visible
         self.show_input()
+        if self._batch_result:  # the other rows keep how they went
+            output_root, outcomes = self._batch_result
+            self._batch_result = output_root, [o for o in outcomes if o[0] != path]
+            self._show_outcomes()
+            self.toggle_log(log_visible)
 
     def _set_log_lines(self, lines: list[str]):
         self.log_text.configure(state="normal")
@@ -979,9 +1079,7 @@ class App(*_APP_BASES):
                 base.append(asset)
 
         self.input_paths = base
-        self._item_status = {_path_key(p): ("Ready", TEXT_MUTED) for p in self.input_paths}
-        self._run_completed = False
-        self.result_dir = None
+        self._reset_results()
         if skipped:
             self._skip_notice = f"{len(skipped)} skipped"
             self._set_log_lines([f"Skipped: {reason.splitlines()[0]}" for _p, reason in skipped])
@@ -998,10 +1096,10 @@ class App(*_APP_BASES):
         if self.is_running:
             return
         selected = filedialog.askopenfilenames(
-            title="Select scene.pkg, .tex, or video wallpaper files",
+            title="Select package, .tex, or video wallpaper files",
             filetypes=[
-                ("Wallpaper Engine Files", ("*.pkg", "*.tex", "*.mp4", "*.webm")),
-                ("Wallpaper Package (scene.pkg)", "*.pkg"),
+                ("Wallpaper Engine Files", ("*.pkg", "*.mpkg", "*.tex", "*.mp4", "*.webm")),
+                ("Wallpaper Package (.pkg/.mpkg)", ("*.pkg", "*.mpkg")),
                 ("Wallpaper Texture (.tex)", "*.tex"),
                 ("Video Wallpaper (.mp4/.webm)", ("*.mp4", "*.webm")),
                 ("All files", "*.*"),
@@ -1030,6 +1128,8 @@ class App(*_APP_BASES):
             return
 
         picked = [wp.asset_path for wp in dialog.selected_items if wp.asset_path]
+        # The dialog has read them all: reading thousands of project.json again would freeze the window
+        self._display_cache.update((wp.asset_path, _wallpaper_display(wp)) for wp in dialog.selected_items if wp.asset_path)
         # Keep non-Steam files already in the queue while replacing Steam selections with what is checked
         if self._run_completed or not self.input_paths:
             merged = picked
@@ -1049,10 +1149,8 @@ class App(*_APP_BASES):
                     merged.append(asset)
 
         self.input_paths = merged
-        self._item_status = {_path_key(p): ("Ready", TEXT_MUTED) for p in self.input_paths}
         self._skip_notice = ""
-        self._run_completed = False
-        self.result_dir = None
+        self._reset_results()
         self._sync_input_var()
         self.show_input()
 
@@ -1069,10 +1167,12 @@ class App(*_APP_BASES):
         """Queue a UI update safely from any thread (never touches Tk off the main thread)."""
         self._ui_queue.put((callback, args))
 
-    def _drain_queue(self):
+    def _drain_queue(self, seconds: float = float("inf")):
+        """Run the queued UI updates, leaving what is left after some seconds for the next call."""
         if not self.winfo_exists():
             return
-        while True:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
             try:
                 callback, args = self._ui_queue.get_nowait()
             except queue.Empty:
@@ -1082,20 +1182,25 @@ class App(*_APP_BASES):
             callback(*args)
 
     def _poll_ui_queue(self):
-        self._drain_queue()
-        if self.winfo_exists() and (self.is_running or not self._ui_queue.empty()):
-            self._polling = True
-            self.after(30, self._poll_ui_queue)
-        else:
-            self._polling = False
+        # A batch of small wallpapers queues updates faster than they are drawn: never freeze the window for them
+        self._drain_queue(0.05)
+        self._poll_id = None
+        if self.is_running or not self._ui_queue.empty():
+            self._start_polling()
 
     def _start_polling(self):
-        if not self._polling and self.winfo_exists():
-            self._polling = True
-            self.after(30, self._poll_ui_queue)
+        if self._poll_id is None and self.winfo_exists():
+            self._poll_id = self.after(30, self._poll_ui_queue)
+
+    def destroy(self):
+        if self._poll_id is not None:
+            self.after_cancel(self._poll_id)
+        super().destroy()
 
     def log_message(self, message: str):
         # Called from the extraction thread: enqueue for the Tk main loop
+        if self._closing.is_set():
+            raise SystemExit  # ends the thread quietly; on the way out the extraction removes what it wrote
         self._post(self._append_log, message)
 
     def _append_log(self, message: str):
@@ -1106,14 +1211,15 @@ class App(*_APP_BASES):
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
-    def _extract_one(self, input_path: Path, output_path: Path, cleanup: bool) -> list[Path]:
+    def _extract_one(self, input_path: Path, output_path: Path, cleanup: bool, problems: list[str]) -> list[Path]:
         suffix = input_path.suffix.lower()
-        if suffix == ".pkg":
+        if suffix in PACKAGE_EXTENSIONS:
             return extract_package(
                 pkg_path=input_path,
                 output_dir=output_path,
                 cleanup_non_images=cleanup,
                 log_callback=self.log_message,
+                problems=problems,
             )
         if suffix == ".tex":
             self.log_message(f"Reading texture {input_path.name}...")
@@ -1122,10 +1228,21 @@ class App(*_APP_BASES):
             return paths
         if suffix in SUPPORTED_VIDEO_EXTENSIONS:
             self.log_message(f"Processing video wallpaper {input_path.name}...")
-            paths = [extract_video_file(input_path, output_path, log_callback=self.log_message)]
-            self.log_message(f"Saved {len(paths)} file(s) to {output_path}")
-            return paths
+            return [extract_video_file(input_path, output_path, log_callback=self.log_message)]
         raise ValueError("Unsupported file format")
+
+    def _attempt(self, input_path: Path, output_path: Path, cleanup: bool) -> tuple[list[Path] | None, str | None]:
+        """Extract one wallpaper and say how it went, as _outcome_status() takes it."""
+        problems: list[str] = []
+        try:
+            if not os.path.isfile(input_path):
+                raise FileNotFoundError("File not found (moved or unsubscribed in Steam)")
+            paths = self._extract_one(input_path, output_path, cleanup, problems)
+        except NothingToExtract as e:
+            return [], failure_reason(e)
+        except Exception as e:
+            return None, failure_reason(e)
+        return paths, f"{_count(len(problems), 'problem')}: {problems[0]}" if problems else None
 
     def cancel_extraction(self):
         if not self.is_running or self._cancel_event.is_set():
@@ -1149,7 +1266,7 @@ class App(*_APP_BASES):
             )
             return
 
-        if len(inputs) == 1 and not inputs[0].is_file():
+        if len(inputs) == 1 and not os.path.isfile(inputs[0]):
             messagebox.showerror("Error", "That file is gone. It may have been moved or unsubscribed in Steam.")
             return
 
@@ -1158,7 +1275,6 @@ class App(*_APP_BASES):
             return
 
         output_root = Path(output_folder)
-        jobs = plan_batch_outputs(inputs, output_root)
 
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
@@ -1172,144 +1288,101 @@ class App(*_APP_BASES):
         run_id = self._run_id
         self._cancel_event.clear()
         self.is_running = True
-        self._run_completed = False
+        self._reset_results()
         self._set_running_ui(True)
         cleanup = self.cleanup_non_images_var.get()
         self._start_polling()
 
-        if len(jobs) == 1:
-            input_path, output_path = jobs[0]
-            self.extracting = str(input_path)
-            self._set_single_status("\u00b7 Extracting\u2026", TEXT_MUTED)
+        if len(inputs) == 1:
+            self.extracting = str(inputs[0])
+            self._set_single_status("Extracting\u2026", TEXT_MUTED)
             self.btn_run.restyle("Extracting\u2026", "disabled")
-            thread = threading.Thread(
-                target=self.run_extraction,
-                args=(input_path, output_path, cleanup, run_id),
-                daemon=True,
-            )
-            thread.start()
-            return
+            target, item = self.run_extraction, inputs[0]
+        else:
+            self.extracting = item = tuple(inputs)
+            self._set_batch_status("Preparing\u2026", TEXT_MUTED)
+            self.btn_run.restyle("Preparing\u2026", "disabled")
+            self.btn_stop.restyle("Stop", "secondary")
+            self.btn_stop.pack(side="right", padx=(px(8), 0), before=self.btn_run)
+            self._item_status = dict.fromkeys(inputs, ("Queued", TEXT_MUTED))
+            self._render_batch()
+            target = self.run_batch_extraction
+        self._worker = threading.Thread(target=target, args=(item, output_root, cleanup, run_id), daemon=True)
+        self._worker.start()
 
-        run_key = tuple(inputs)
-        self.extracting = run_key
-        self.batch_status.configure(text=f"\u00b7 Extracting 1/{len(jobs)}\u2026", fg=TEXT_MUTED)
-        self.btn_run.restyle(f"Extracting 1/{len(jobs)}\u2026", "disabled")
-        self.btn_stop.restyle("Stop", "secondary")
-        self.btn_stop.pack(side="right", padx=(px(8), 0), before=self.btn_run)
-        for path in inputs:
-            self._set_item_status(path, "Queued", TEXT_MUTED)
-
-        thread = threading.Thread(
-            target=self.run_batch_extraction,
-            args=(run_key, output_root, jobs, cleanup, run_id),
-            daemon=True,
-        )
-        thread.start()
-
-    def _set_item_status(self, path: Path, text: str, color: str):
-        key = _path_key(path)
-        self._item_status[key] = (text, color)
-        lbl = self._batch_row_labels.get(key)
-        if lbl is not None and lbl.winfo_exists():
-            lbl.configure(text=text, fg=color)
-
-    def _scroll_row_into_view(self, path: Path):
-        row = self._batch_row_frames.get(_path_key(path))
-        if row is None or not row.winfo_exists():
-            return
-        total_h = self.batch_items_frame.winfo_height()
-        if total_h <= 0 or self.batch_canvas.yview() == (0.0, 1.0):
-            return
-        top = row.winfo_y() / total_h
-        bottom = (row.winfo_y() + row.winfo_height()) / total_h
-        first, last = self.batch_canvas.yview()
-        if top < first:
-            self.batch_canvas.yview_moveto(top)
-        elif bottom > last:
-            self.batch_canvas.yview_moveto(max(0.0, bottom - (last - first)))
-
-    def _update_batch_progress(self, run_id: int, run_key: tuple[Path, ...], idx: int, total: int,
-                               path: Path, status: str, color: str):
+    def _update_batch_progress(self, run_id: int, run_key: tuple[Path, ...], pos: int, status: str, color: str):
         if not self.winfo_exists() or run_id != self._run_id or tuple(self.input_paths) != run_key:
             return
-        self._set_item_status(path, status, color)
+        self._item_status[run_key[pos]] = (status, color)
         if status == "Extracting\u2026":
-            self.batch_status.configure(text=f"\u00b7 Extracting {idx}/{total}\u2026", fg=TEXT_MUTED)
-            self.btn_run.restyle(f"Extracting {idx}/{total}\u2026", "disabled")
-            self._scroll_row_into_view(path)
+            progress = f"Extracting {pos + 1}/{len(run_key)}\u2026"
+            self._set_batch_status(progress, TEXT_MUTED)
+            self.btn_run.restyle(progress, "disabled")
+            self._scroll_row_into_view(pos)
+        if pos in self._batch_drawn:
+            self._render_batch()
 
-    def run_extraction(self, input_path: Path, output_path: Path, cleanup: bool, run_id: int | None = None):
+    def run_extraction(self, input_path: Path, output_root: Path, cleanup: bool, run_id: int | None = None):
         if run_id is None:
             run_id = self._run_id
+        self.log_message("Starting extraction process...\n")
         try:
-            self.log_message("Starting extraction process...\n")
-            paths = self._extract_one(input_path, output_path, cleanup)
-            self._post(self.show_result, paths, run_id)
+            [(_input, output_path)] = plan_outputs([input_path], output_root)
         except Exception as e:
-            self.log_message(f"\nFailed: {e}")
-            self._post(self.show_result, None, run_id)
+            paths, note = None, failure_reason(e)
+        else:
+            paths, note = self._attempt(input_path, output_path, cleanup)
+        if note:
+            self.log_message(f"\nFinished with errors. {note}" if paths else f"\n{_outcome_status(paths, note)[0]}")
+        self._post(self.show_result, paths, run_id, note)
         if threading.current_thread() is self._main_thread:
             self._drain_queue()
 
     def run_batch_extraction(
-        self,
-        run_key: tuple[Path, ...],
-        output_root: Path,
-        jobs: list[tuple[Path, Path]],
-        cleanup: bool,
-        run_id: int | None = None,
+        self, run_key: tuple[Path, ...], output_root: Path, cleanup: bool, run_id: int | None = None
     ):
         if run_id is None:
             run_id = self._run_id
+        titles = self._titles
         outcomes: list[tuple[Path, list[Path] | None, str | None]] = []
-        total = len(jobs)
-        cancelled = False
+        total = len(run_key)
         self.log_message(f"Starting batch extraction of {total} wallpapers...\n")
-        for idx, (input_path, output_path) in enumerate(jobs, 1):
-            if self._cancel_event.is_set():
-                cancelled = True
-                self._post(self._update_batch_progress, run_id, run_key, idx, total, input_path, "Cancelled", TEXT_MUTED)
-                continue
-            title, _detail, _wp = self._cached_display(input_path)
-            self.log_message(f"[{idx}/{total}] {title}")
-            self._post(self._update_batch_progress, run_id, run_key, idx, total, input_path, "Extracting\u2026", TEXT_MUTED)
-            try:
-                if not input_path.is_file():
-                    raise FileNotFoundError("File not found (moved or unsubscribed in Steam)")
-                paths = self._extract_one(input_path, output_path, cleanup)
-                outcomes.append((input_path, paths, None))
-                if paths:
-                    n = len(paths)
-                    self._post(
-                        self._update_batch_progress, run_id, run_key, idx, total, input_path,
-                        f"{n} file{'s' if n != 1 else ''}", ACCENT_COLOR,
-                    )
+        try:
+            for pos, (input_path, output_path) in enumerate(plan_outputs(list(run_key), output_root)):
+                if self._cancel_event.is_set():
+                    break
+                self.log_message(f"[{pos + 1}/{total}] {titles[input_path]}")
+                if is_extracted(input_path, output_path, cleanup_non_images=cleanup):
+                    paths = note = None
+                    self.log_message(f"Already extracted to {output_path}, skipped")
                 else:
-                    self._post(
-                        self._update_batch_progress, run_id, run_key, idx, total, input_path,
-                        "Empty", WARNING_COLOR,
-                    )
-            except Exception as e:
-                self.log_message(f"Failed ({title}): {e}")
-                outcomes.append((input_path, None, str(e)))
-                self._post(
-                    self._update_batch_progress, run_id, run_key, idx, total, input_path,
-                    "Failed", ERROR_COLOR,
-                )
-            self.log_message("")
+                    self._post(self._update_batch_progress, run_id, run_key, pos, "Extracting\u2026", TEXT_MUTED)
+                    paths, note = self._attempt(input_path, output_path, cleanup)
+                    if note and not paths:
+                        self.log_message(_outcome_status(paths, note)[0])
+                outcomes.append((input_path, paths, note))
+                self._post(self._update_batch_progress, run_id, run_key, pos, *_outcome_status(paths, note))
+                self.log_message("")
+        except Exception as e:  # the outputs couldn't be planned: say so on every row and unlock the window
+            outcomes += [(path, None, failure_reason(e)) for path in run_key[len(outcomes):]]
 
-        succeeded = sum(1 for _p, paths, _err in outcomes if paths)
-        total_files = sum(len(paths) for _p, paths, _err in outcomes if paths)
-        prefix = "Stopped!" if cancelled else "Done!"
+        extracted = [paths for _p, paths, _note in outcomes if paths]
+        already = sum(1 for _p, paths, note in outcomes if paths is None and note is None)
+        cancelled = len(outcomes) < total
+        notes = [f"- {titles[path]}: {note}" for path, _paths, note in outcomes if note]
+        prefix = "Stopped!" if cancelled else "Finished with errors." if notes else "Done!"
         self.log_message(
-            f"{prefix} Extracted {succeeded} of {total} wallpaper(s) ({total_files} file(s)) to {output_root}"
+            f"{prefix} Extracted {len(extracted)} of {total} wallpaper(s) ({sum(map(len, extracted))} file(s)) "
+            f"to {output_root}" + (f" ({already} already extracted, skipped)" if already else "")
         )
-        self._post(self.show_batch_result, run_key, output_root, outcomes, run_id, cancelled)
+        if notes:  # last, so they are what the log shows when it opens
+            self.log_message("\n".join(notes))
+        self._post(self.show_batch_result, run_key, output_root, outcomes, run_id)
         if threading.current_thread() is self._main_thread:
             self._drain_queue()
 
-    def show_result(self, paths: list[Path] | None, run_id: int | None = None):
-        """Unlock the UI after a single-item run: paths extracted, or None when it failed."""
+    def show_result(self, paths: list[Path] | None, run_id: int | None = None, note: str | None = None):
+        """Unlock the UI after a single-item run; paths and note are as _outcome_status() takes them."""
         if not self.winfo_exists():
             return
         if run_id is not None and run_id != self._run_id:
@@ -1319,24 +1392,24 @@ class App(*_APP_BASES):
         if self.input_path_var.get().strip() != self.extracting:
             self.show_input()  # another wallpaper was picked meanwhile: this result isn't about it
             return
+        self._has_result = True
         self.btn_details.pack(side="left")
-        if not paths:
-            failed = paths is None
-            self._run_completed = False
-            self.btn_run.restyle("Extract", "primary")
-            self._set_single_status(
-                "\u00b7 Failed" if failed else "\u00b7 Nothing extracted",
-                ERROR_COLOR if failed else WARNING_COLOR,
-            )
+        text, color = _outcome_status(paths, note if paths or note else "see the log")
+        self._set_single_status(f"{'Saved ' if paths else ''}{text}", color, alone=color != ACCENT_COLOR)
+        self._run_completed = bool(paths)
+        if note or not paths:
             self.toggle_log(True)
-            return
-        self._run_completed = True
-        self.result_dir = Path(os.path.commonpath([p.parent for p in paths]))
-        count = len(paths)
-        self._set_single_status(f"\u00b7 Saved {count} file{'s' if count != 1 else ''}", ACCENT_COLOR)
-        # The folder is the next step now
-        self.btn_run.restyle("Extract", "secondary")
-        self.btn_open.pack(side="right", padx=(px(8), 0), before=self.btn_run)
+        self._offer_folder(Path(os.path.commonpath([p.parent for p in paths])) if paths else None)
+
+    def _offer_folder(self, folder: Path | None):
+        """Make opening folder the next step, or extracting again if there is none."""
+        self.result_dir = folder
+        self.btn_run.restyle(
+            f"Extract {len(self.input_paths)}" if len(self.input_paths) >= 2 else "Extract",
+            "secondary" if folder else "primary",
+        )
+        if folder:
+            self.btn_open.pack(side="right", padx=(px(8), 0), before=self.btn_run)
 
     def show_batch_result(
         self,
@@ -1344,9 +1417,11 @@ class App(*_APP_BASES):
         output_root: Path,
         outcomes: list[tuple[Path, list[Path] | None, str | None]],
         run_id: int | None = None,
-        cancelled: bool = False,
     ):
-        """Unlock the UI after a batch run and display the overall + per-item result."""
+        """Unlock the UI after a batch run and display the overall + per-item result.
+
+        outcomes holds (path, paths, note) as _outcome_status() takes them, for the wallpapers reached before a Stop.
+        """
         if not self.winfo_exists():
             return
         if run_id is not None and run_id != self._run_id:
@@ -1357,52 +1432,47 @@ class App(*_APP_BASES):
         if tuple(self.input_paths) != run_key:
             self.show_input()
             return
+        self._has_result = True
+        self._item_status = dict.fromkeys(run_key, ("Cancelled", TEXT_MUTED))
+        self._item_status.update((path, _outcome_status(paths, note)) for path, paths, note in outcomes)
+        self._batch_result = output_root, outcomes
+        self._show_outcomes()
+        if not self._run_completed:
+            self.toggle_log(True)
 
-        total = len(run_key)
-        succeeded = sum(1 for _p, paths, _err in outcomes if paths)
-        failed = sum(1 for _p, paths, _err in outcomes if paths is None)
-        empty = sum(1 for _p, paths, _err in outcomes if paths is not None and len(paths) == 0)
-        skipped_cancel = total - len(outcomes)
-        total_files = sum(len(paths) for _p, paths, _err in outcomes if paths)
-        run_label = f"Extract {len(self.input_paths)}"
-
+    def _show_outcomes(self):
+        """Sum up the last batch for the wallpapers still in the queue, and offer the next step."""
+        output_root, outcomes = self._batch_result
+        total = len(self.input_paths)
+        results = [(paths, note) for _path, paths, note in outcomes]
+        extracted = sum(1 for paths, _note in results if paths)
+        already = results.count((None, None))
+        partial = sum(1 for paths, note in results if paths and note)
+        failed = sum(1 for paths, note in results if paths is None and note)
+        empty = sum(1 for paths, _note in results if paths is not None and not paths)
+        self._run_completed = extracted + already == total and not partial
         self.btn_details.pack(side="left")
-        if succeeded == 0:
-            self._run_completed = False
-            self.result_dir = None
-            self.btn_run.restyle(run_label, "primary")
-            if cancelled:
-                msg, color = f"\u00b7 Stopped ({failed} failed)" if failed else "\u00b7 Stopped", WARNING_COLOR
-            elif failed:
-                parts = [f"{failed} failed"] + ([f"{empty} empty"] if empty else [])
-                msg, color = f"\u00b7 {', '.join(parts)}", ERROR_COLOR
-            else:
-                msg, color = "\u00b7 Nothing extracted", WARNING_COLOR
-            self.batch_status.configure(text=msg, fg=color)
-            self.toggle_log(True)
-            return
+        self._offer_folder(output_root if extracted or already else None)
+        self._render_batch()
 
-        self.result_dir = output_root
-        all_clean = (succeeded == total and not cancelled)
-        self._run_completed = all_clean
-        if all_clean:
-            self.batch_status.configure(
-                text=f"\u00b7 Saved {total_files} file{'s' if total_files != 1 else ''}",
-                fg=ACCENT_COLOR,
-            )
-            self.btn_run.restyle(run_label, "secondary")
+        if total == 1:  # the others were removed from the queue
+            text, color = self._item_status[self.input_paths[0]]
+            self._set_single_status(text, color, alone=True)
+        elif self._run_completed:
+            parts = [f"Saved {_count(sum(len(paths or ()) for paths, _note in results), 'file')}"] if extracted else []
+            if already:
+                parts.append(f"{already} already extracted" if extracted else "All already extracted")
+            self._set_batch_status(", ".join(parts), ACCENT_COLOR)
         else:
-            parts = [f"{succeeded}/{total} extracted"]
-            if failed:
-                parts.append(f"{failed} failed")
-            if empty:
-                parts.append(f"{empty} empty")
-            if skipped_cancel:
-                parts.append(f"{skipped_cancel} stopped")
-            self.batch_status.configure(text=f"\u00b7 {', '.join(parts)}", fg=WARNING_COLOR)
-            self.btn_run.restyle(run_label, "secondary")
-            self.toggle_log(True)
-        self.btn_open.pack(side="right", padx=(px(8), 0), before=self.btn_run)
+            parts = [f"{extracted}/{total} extracted"] if extracted else []
+            parts += [f"{n} {label}" for n, label in (
+                # What is already there comes right after: cut off, the rest would look lost
+                (already, "already extracted"), (failed, "failed"), (partial, "with problems"), (empty, "empty"),
+                (total - len(outcomes), "stopped"),
+            ) if n]
+            self._set_batch_status(
+                ", ".join(parts), ERROR_COLOR if failed and not extracted and not already else WARNING_COLOR
+            )
 
 
 def main(paths: Path | list[Path] | None = None):
@@ -1411,6 +1481,7 @@ def main(paths: Path | list[Path] | None = None):
         app.after_idle(app.set_input, paths)
     elif paths:
         app.after_idle(app.add_inputs, list(paths), True)
+    app.check_for_update()
     app.mainloop()
 
 

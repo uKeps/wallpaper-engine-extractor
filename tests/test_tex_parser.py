@@ -1,3 +1,4 @@
+import io
 import os
 import struct
 import tempfile
@@ -7,8 +8,9 @@ from pathlib import Path
 from unittest import mock
 
 from builders import (
-    COLOR_BLOCK_3, COLOR_ROW_3, DXT5_ALPHA_5, DXT5_CODES_5, COLOR_BLOCK,
-    dxt_block, dxt_block_rgba, lz4_compress, lz4_sequence, mip, read_image, tex_bytes,
+    COLOR_BLOCK_3, COLOR_ROW_3, DXT5_ALPHA_5, DXT5_CODES_5, COLOR_BLOCK, ETC2_ALPHA, ETC2_COLOR_BLOCKS,
+    dxt_block, dxt_block_rgba, etc2_block_rgba, lz4_compress, lz4_run, lz4_sequence, mip, read_image,
+    tex_bytes,
 )
 from wallpaper_engine_extractor import tex_parser as tp
 
@@ -32,8 +34,10 @@ def sample(fmt: int, width: int, height: int) -> tuple[bytes, bytes]:
         data = bytes((i * 5) % 256 for i in range(n * 2))
         return data, b"".join(bytes((data[i + 1],) * 3 + (data[i],)) for i in range(0, n * 2, 2))
     name = tp.TEX_FORMATS[fmt]
-    block = dxt_block(name)
-    pixels = dxt_block_rgba(name)
+    if fmt == tp.ETC2:
+        block, pixels = ETC2_ALPHA + ETC2_COLOR_BLOCKS["T"][0], etc2_block_rgba("T")
+    else:
+        block, pixels = dxt_block(name), dxt_block_rgba(name)
     data = block * (((width + 3) // 4) * ((height + 3) // 4))
     expected = b"".join(bytes(pixels[(y % 4) * 4 + x % 4]) for y in range(height) for x in range(width))
     return data, expected
@@ -277,14 +281,21 @@ class ExtractTexTest(TempDirCase):
         # 8192x8192 RGBA8888 sprite sheet is 256 MiB (268,435,456 bytes), above RePKG's decimal 250 MB cap
         sheet_bytes = 8192 * 8192 * 4
         self.assertGreaterEqual(tp.MAX_MIPMAP_BYTES, sheet_bytes)
-        tex = tex_bytes(size=(4, 4), images=[[mip(4, 4, b"\0" * 64, lz4=True)]])
-        at = tex.index(struct.pack("<ii", 1, 64)) + 4
-        patched = tex[:at] + struct.pack("<i", sheet_bytes) + tex[at + 4:]
+        tex = tex_bytes(size=(4, 4), images=[[mip(8192, 8192, b"packed", lz4=sheet_bytes)]])
         with mock.patch.object(tp, "lz4_decompress", return_value=b"ok") as dec:
-            info = tp.parse_tex(patched)
-        dec.assert_called_once()
-        self.assertEqual(dec.call_args.args[1], sheet_bytes)
-        self.assertEqual(info.images[0][0].data, b"ok")
+            info = tp.parse_tex(tex)
+            dec.assert_not_called()  # parsing never decompresses
+            self.assertEqual(info.images[0][0].data, b"ok")
+        dec.assert_called_once_with(b"packed", sheet_bytes)
+
+    def test_smaller_mipmaps_are_not_decompressed_unless_requested(self):
+        data, _ = sample(tp.RGBA8888, 8, 8)
+        tex = tex_bytes(size=(8, 8), images=[[mip(8, 8, data, lz4=True), mip(4, 4, data[:64], lz4=True)]])
+        for all_mipmaps, calls in ((False, 1), (True, 2)):
+            with self.subTest(all_mipmaps), pillow(False), \
+                    mock.patch.object(tp, "lz4_decompress", wraps=tp.lz4_decompress) as dec:
+                self.extract(tex, f"lazy{calls}", extract_all_mipmaps=all_mipmaps)
+                self.assertEqual(dec.call_count, calls)
 
 
 class CorruptTexTest(TempDirCase):
@@ -369,6 +380,138 @@ class CorruptTexTest(TempDirCase):
             tp.parse_tex(tex)
         with self.assertRaises(ValueError):
             tp.decode_pixels(tp.DXT1, 32768, 32768, b"\0" * 16)
+
+
+class HostileTexTest(TempDirCase):
+    """Small files that ask for a lot, and failures that must leave nothing behind."""
+
+    def assert_rejected(self, tex, message, name="hostile"):
+        with self.assertRaisesRegex(ValueError, message):
+            self.extract(tex, name)
+        self.assertFalse((self.tmp / f"out_{name}").exists())
+
+    def gif(self, frames, w=4, h=4, **kwargs):
+        kwargs.setdefault("images", [[mip(w, h, b"\x80" * (w * h * 4))]])
+        return tex_bytes(flags=tp.FLAG_IS_GIF, size=(w, h), texs="TEXS0002", frames=frames, **kwargs)
+
+    def test_lz4_bigger_than_the_image(self):
+        for size, ok in ((1 << 20, True), ((1 << 20) + 1, False), (tp.MAX_MIPMAP_BYTES, False)):
+            tex = tex_bytes(size=(4, 4), images=[[mip(4, 4, lz4_run(size), lz4=size)]])
+            with self.subTest(size=size):
+                if ok:
+                    self.assertEqual(len(self.extract(tex, "slack")), 1)
+                else:
+                    self.assert_rejected(tex, "too big for 4x4 RGBA8888")
+
+    def test_embedded_lz4_bomb(self):
+        def embedded(size, stored):
+            return tex_bytes(size=(4, 4), images=[[mip(4, 4, bytes(stored), lz4=size)]], fif=34)
+        self.assert_rejected(embedded(tp.MAX_MIPMAP_BYTES, 2_100_000), "claim to decompress")
+        limit = tp.MAX_EMBEDDED_BYTES
+        tp.parse_tex(embedded(limit, 100))             # small enough to write whatever the ratio
+        tp.parse_tex(embedded(limit * 2, limit // 8))  # big, but a believable ratio
+        # the ratio counts for the whole file, not for each image
+        images = [[mip(4, 4, bytes(1000), lz4=True)] for _ in range(3)]
+        with mock.patch.object(tp, "MAX_EMBEDDED_BYTES", 2500), self.assertRaisesRegex(ValueError, "claim"):
+            tp.parse_tex(tex_bytes(size=(4, 4), images=images, fif=34))
+
+    def test_many_images_are_limited_by_their_decoded_size(self):
+        # 65 empty 4096x8192 DXT1 images would decode to 8 GiB of pixels
+        tex = tex_bytes(fmt=tp.DXT1, size=(4, 4), images=[[mip(4096, 8192, b"")]] * 65)
+        self.assert_rejected(tex, "total mipmap data exceeds")
+
+    @unittest.skipUnless(tp.HAS_PILLOW, "Pillow not installed")
+    def test_frame_bomb(self):
+        frame = (0, 0.05, 0, 0, 64, 0, 0, 64)
+        with mock.patch.object(tp, "MIN_FRAME_PIXELS", 3 * 64 * 64):
+            self.assertEqual(len(self.extract(self.gif([frame] * 3, 64, 64), "fits")), 2)
+            self.assert_rejected(self.gif([frame] * 4, 64, 64), "Animation is too big: 4 frames")
+        with mock.patch.object(tp, "MIN_FRAME_PIXELS", 0):
+            # as many pixels as the sheets that are used, and no more
+            images = [[mip(64, 64, bytes(64 * 64 * 4))]] * 3
+            tex = self.gif([frame, (1, *frame[1:])], 64, 64, images=images)
+            self.assertEqual(len(self.extract(tex, "sheets")), 4)
+            tex = self.gif([frame, (1, *frame[1:]), frame], 64, 64, images=images)
+            self.assert_rejected(tex, "Animation is too big")
+            with mock.patch.object(tp, "MAX_FRAME_PIXELS", 64 * 64 - 1):
+                self.assert_rejected(self.gif([frame], 64, 64), "Animation is too big")
+
+    @unittest.skipUnless(tp.HAS_PILLOW, "Pillow not installed")
+    def test_frame_outside_the_sheet(self):
+        for n, (x, y) in enumerate(((3e9, 0), (0, -3e9), (4, 0), (0, -4))):
+            with self.subTest(x=x, y=y):
+                self.assert_rejected(self.gif([(0, 0.1, x, y, 4, 0, 0, 4)]), "outside the 4x4 sheet", f"off{n}")
+        self.assertEqual(len(self.extract(self.gif([(0, 0.1, 3, 3, 4, 0, 0, 4)]), "partly")), 2)
+        # Like the texture of RePKG's issue #18: more frames listed than the sheet has room for
+        extra = self.gif([(0, 0.1, 0, 0, 2, 0, 0, 4), (0, 0.1, 2, 0, 2, 0, 0, 4), (0, 0.1, 0, 4, 2, 0, 0, 4)])
+        self.assertEqual([p.suffix for p in self.extract(extra, "extra")], [".png", ".gif"])
+
+    @unittest.skipUnless(tp.HAS_PILLOW, "Pillow not installed")
+    def test_embedded_sheet(self):
+        from PIL import Image
+        buffer = io.BytesIO()
+        Image.effect_noise((64, 64), 50).save(buffer, "PNG")
+        png = buffer.getvalue()
+        frames = [(0, 0.1, 0, 0, 8, 0, 0, 8), (0, 0.1, 8, 0, 8, 0, 0, 8)]
+        def tex(payload):
+            return self.gif(frames, images=[[mip(64, 64, payload)]], fif=13)
+        self.assertEqual([p.suffix for p in self.extract(tex(png), "good")], [".png", ".gif"])
+        self.assert_rejected(tex(b"this is not a png"), "Can't read the sprite sheet")
+        self.assert_rejected(tex(png[:len(png) // 2]), "Can't read the sprite sheet")  # only the pixels are cut
+        with mock.patch.object(tp, "MAX_MIPMAP_BYTES", 64 * 64 * 4 - 1):
+            self.assert_rejected(tex(png), "64x64 is too big")
+
+    @unittest.skipUnless(tp.HAS_PILLOW, "Pillow not installed")
+    def test_identical_frames_whose_delays_overflow(self):
+        self.assert_rejected(self.gif([(0, 330.0, 0, 0, 2, 0, 0, 2)] * 2), "shown for too long")
+
+    def test_out_of_memory_is_a_clean_error(self):
+        data, _ = sample(tp.RGBA8888, 4, 4)
+        tex = tex_bytes(size=(4, 4), images=[[mip(4, 4, data)]])
+        for name in ("parse_tex", "decode_pixels"):
+            with self.subTest(name), mock.patch.object(tp, name, side_effect=MemoryError):
+                self.assert_rejected(tex, "^Not enough memory to decode hostile.tex$")
+
+    def test_failure_deletes_only_what_this_call_wrote(self):
+        data, _ = sample(tp.RGBA8888, 4, 4)
+        tex = tex_bytes(size=(4, 4), images=[[mip(4, 4, data)], [mip(4, 4, b"short")]])
+        for use_pillow in PILLOW_MODES:
+            with self.subTest(pillow=use_pillow), pillow(use_pillow):
+                self.assert_rejected(tex, "too short")
+                out = self.tmp / "out_kept"
+                out.mkdir(exist_ok=True)
+                (out / "mine.txt").write_text("mine")
+                with self.assertRaises(ValueError):
+                    self.extract(tex, "kept")
+                self.assertEqual([p.name for p in out.iterdir()], ["mine.txt"])
+
+    def test_disk_error_is_not_a_corrupt_file(self):
+        data, _ = sample(tp.RGBA8888, 4, 4)
+        tex = tex_bytes(size=(4, 4), images=[[mip(4, 4, data)]])
+        with pillow(False):
+            (self.tmp / "out_blocked" / "blocked.bmp").mkdir(parents=True)
+            with self.assertRaises(OSError):
+                self.extract(tex, "blocked")
+        self.assertTrue((self.tmp / "out_blocked" / "blocked.bmp").is_dir())
+
+    @unittest.skipUnless(tp.HAS_PILLOW, "Pillow not installed")
+    def test_disk_error_while_saving_the_gif(self):
+        from PIL import Image
+        real_save = Image.Image.save
+        def save(image, out, fmt, **kwargs):
+            if fmt == "GIF":
+                raise OSError(28, "No space left on device")
+            real_save(image, out, fmt, **kwargs)
+        with mock.patch.object(Image.Image, "save", save), self.assertRaises(OSError):
+            self.extract(gif_tex(), "full")
+        self.assertFalse((self.tmp / "out_full").exists())
+
+    def test_log_callback_that_raises_leaves_nothing(self):
+        def stop(_message):
+            raise KeyboardInterrupt
+        with pillow(False), self.assertRaises(KeyboardInterrupt):
+            self.extract(gif_tex(), "stopped", log_callback=stop)
+        self.assertFalse((self.tmp / "out_stopped").exists())
 
 
 if __name__ == "__main__":

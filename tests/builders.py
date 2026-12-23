@@ -53,7 +53,13 @@ def lz4_compress(data: bytes) -> bytes:
     return bytes(out)
 
 
+def lz4_run(size: int) -> bytes:
+    """An LZ4 block of about size / 255 bytes that expands to `size` zero bytes."""
+    return lz4_sequence(b"\0", 1, size - 1)
+
+
 def mip(width, height, data, lz4=False):
+    """One mipmap. lz4=True compresses data; an int means data is already LZ4, declared to unpack to that size."""
     return (width, height, data, lz4)
 
 
@@ -79,9 +85,9 @@ def tex_bytes(
             if v4_layout:
                 out += struct.pack("<ii", 1, 2) + b'{"cond":1}\0' + struct.pack("<i", 1)
             out += struct.pack("<ii", w, h)
-            payload = lz4_compress(data) if lz4 else data
+            payload = lz4_compress(data) if lz4 is True else data
             if version >= 2:
-                out += struct.pack("<ii", 1 if lz4 else 0, len(data))
+                out += struct.pack("<ii", 1 if lz4 else 0, len(data) if lz4 is True else lz4 or len(data))
             out += struct.pack("<i", len(payload)) + payload
     if texs:
         out += texs.encode() + b"\0" + struct.pack("<i", len(frames))
@@ -177,6 +183,52 @@ DXT5_CODES = [255, 0] + [((7 - i) * 255) // 7 for i in range(1, 7)]
 # a0=0 <= a1=255 (5-step mode, index 6 = 0, index 7 = 255)
 DXT5_ALPHA_5 = bytes([0, 255]) + (sum(k % 8 << 3 * k for k in range(16))).to_bytes(6, "little")
 DXT5_CODES_5 = [0, 255] + [(i * 255) // 5 for i in range(1, 5)] + [0, 255]
+
+
+# One hand-encoded ETC2 color block per mode, with the RGB rows worked out from the Khronos
+# formulas. The index bits number pixels by column, so each block has either equal rows or
+# equal columns: reading them by row would swap the two.
+INDEX_IS_Y, INDEX_IS_X = bytes.fromhex("CCCCAAAA"), bytes.fromhex("FF00F0F0")
+
+
+def _equal_columns(*left, right=None):
+    return [(a, a, b, b) for a, b in zip(left, right or left)]
+
+
+ETC2_COLOR_BLOCKS = {
+    # base (136, 68, 0) +-2/8 on the left half, (17, 34, 255) +-47/183 on the right half
+    "individual": (bytes.fromhex("81420F1C") + INDEX_IS_Y, _equal_columns(
+        (138, 70, 2), (144, 76, 8), (134, 66, 0), (128, 60, 0),
+        right=[(64, 81, 255), (200, 217, 255), (0, 0, 208), (0, 0, 72)])),
+    # base (132, 82, 165) +-5/17 on the top half, (156, 49, 156) +-9/29 on the bottom half
+    "differential": (bytes.fromhex("8354A72B") + INDEX_IS_X,
+                     [((137, 87, 170), (149, 99, 182), (127, 77, 160), (115, 65, 148))] * 2
+                     + [((165, 58, 165), (185, 78, 185), (147, 40, 147), (127, 20, 127))] * 2),
+    # (221, 34, 85), then (255, 136, 17) +32, +0, -32
+    "T": (bytes.fromhex("F925F81B") + INDEX_IS_Y, _equal_columns(
+        (221, 34, 85), (255, 168, 49), (255, 136, 17), (223, 104, 0))),
+    # (102, 187, 68) +-23, (153, 51, 238) +-23: first color below the second, so an even distance index
+    "H": (bytes.fromhex("35F249F6") + INDEX_IS_X,
+          [((125, 210, 91), (79, 164, 45), (176, 74, 255), (130, 28, 215))] * 4),
+    # the same colors swapped: an odd distance index, +-32
+    "H swapped": (bytes.fromhex("49FB35A6") + INDEX_IS_X,
+                  [((185, 83, 255), (121, 19, 206), (134, 219, 100), (70, 155, 36))] * 4),
+    # corners (65, 129, 0), (130, 0, 255) to the right, (195, 255, 85) below
+    "planar": (bytes.fromhex("2100044201FE1FD5"), [
+        ((65, 129, 0), (81, 97, 64), (98, 65, 128), (114, 32, 191)),
+        ((98, 161, 21), (114, 128, 85), (130, 96, 149), (146, 64, 213)),
+        ((130, 192, 43), (146, 160, 106), (163, 128, 170), (179, 95, 234)),
+        ((163, 224, 64), (179, 191, 128), (195, 159, 191), (211, 127, 255))]),
+}
+# EAC alpha: base 100, multiplier 3, modifiers -1 -2 -3 -10 0 1 2 9; pixel i (by column) has index i % 8
+ETC2_ALPHA = bytes.fromhex("643D053977053977")
+ETC2_ALPHA_ROWS = [(97, 100, 97, 100), (94, 103, 94, 103), (91, 106, 91, 106), (70, 127, 70, 127)]
+
+
+def etc2_block_rgba(mode: str) -> list[tuple[int, int, int, int]]:
+    """Expected 16 RGBA pixels (row-major) of ETC2_ALPHA + the mode's color block."""
+    return [(*rgb, a) for row, alphas in zip(ETC2_COLOR_BLOCKS[mode][1], ETC2_ALPHA_ROWS)
+            for rgb, a in zip(row, alphas)]
 
 
 def dxt_block_rgba(fmt_name: str) -> list[tuple[int, int, int, int]]:
