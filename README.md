@@ -21,7 +21,7 @@ Get the original image or video out of a Wallpaper Engine wallpaper. It unpacks 
 ## How to use
 
 1. Open `WallpaperExtractor.exe`.
-2. Click **Find in Steam** and pick a wallpaper from the list (it finds every wallpaper you've downloaded, with thumbnails). Or drag its Workshop folder onto the window.
+2. Click **Find in Steam** and pick one or several wallpapers from the list (it finds every wallpaper you've downloaded, with thumbnails, and you can search it or filter it by type). Or drag Workshop folders onto the window.
 3. Click **Extract**, then **Open folder**.
 
 Your files land in **`Desktop\Wallpaper Extracted\<wallpaper title>`**. Click **Change** to save somewhere else.
@@ -31,15 +31,30 @@ Your files land in **`Desktop\Wallpaper Extracted\<wallpaper title>`**. Click **
 - **Scene wallpapers:** every image inside, as PNG (or JPG, when that's how it was packed). Animated textures also come out as a `.gif`.
 - **The main image:** a copy of the scene's background, named after the wallpaper, at the top of its folder.
 - **Video wallpapers:** the original `.mp4` or `.webm`, copied out.
-- **Just the pictures:** "Only keep images and videos" (on by default) throws away shaders, scripts and settings files.
+- **Just the pictures:** "Only keep images and videos" (on by default) throws away everything else: shaders, scripts, sounds, fonts and settings files.
+- **Phone packages:** wallpapers exported for the Wallpaper Engine phone app (`.mpkg`) work like `scene.pkg`.
 
-Compressed, LZ4-packed and animated textures are all handled. Details are in [docs/FORMAT.md](https://github.com/uKeps/wallpaper-engine-extractor/blob/master/docs/FORMAT.md).
+Compressed (DXT and ETC2), LZ4-packed and animated textures are all handled. Details are in [docs/FORMAT.md](https://github.com/uKeps/wallpaper-engine-extractor/blob/master/docs/FORMAT.md).
 
 ## FAQ
 
 #### Where are my files?
 
 In `Wallpaper Extracted` on your Desktop, one folder per wallpaper, named after its title. Click **Open folder** after extracting to jump straight there.
+
+Two wallpapers with the same title get a folder each: the second one is named `Title (Workshop ID)`.
+
+#### I extracted the same wallpapers again and nothing happened
+
+When you extract several wallpapers at once, the ones that are already in the output folder, unchanged and extracted with the same options, are skipped. The list says **Already extracted** next to them. To redo one, extract it on its own: a single wallpaper is always extracted again.
+
+#### A wallpaper failed. Why?
+
+The reason is written under its name in the list, and in full under **Show log**. The most common one is a texture in a format the app can't read yet: the other images of that wallpaper are still saved. A wallpaper that fails, or that you interrupt by closing the window, leaves nothing half-done in the output folder.
+
+#### What is the `.wallpaper-extractor.json` file in each folder?
+
+A small note the app leaves so it knows which wallpaper a folder belongs to, and can skip it next time. It is hidden on Windows. Deleting it is harmless: the app then no longer knows the folder is its own, and extracts that wallpaper into a new folder, `Title (Workshop ID)`. The same happens once with folders made by version 1.3.0 or older, which don't have the note.
 
 #### Why do I get several images instead of one?
 
@@ -100,8 +115,8 @@ python main.py                    # opens the app
 python main.py --list-wallpapers                    # installed wallpapers: title, ID, type, file
 python main.py "path/to/scene.pkg"                  # output goes to scene_extracted/ next to the .pkg
 python main.py "path/to/scene.pkg" -o out           # choose the output folder
-python main.py "path/to/texture.tex" -o out         # a single .tex, or an .mp4/.webm, works the same way
-python main.py ".../workshop/content/431960" -o out # a whole folder: one subfolder per wallpaper
+python main.py "path/to/texture.tex" -o out         # a single .tex, .mpkg, or an .mp4/.webm, works the same way
+python main.py ".../workshop/content/431960" -o out # a whole folder: one subfolder per wallpaper, skipping the ones already there
 ```
 
 | Option | What it does |
@@ -109,9 +124,12 @@ python main.py ".../workshop/content/431960" -o out # a whole folder: one subfol
 | `-o, --output PATH` | Output folder. Default: `<name>_extracted` next to a `.pkg` or folder, and the input's own folder for a `.tex` or video |
 | `--no-tex-convert` | Keep `.tex` files as they are |
 | `--all-mipmaps` | Save every mipmap size, not just the largest |
-| `--no-cleanup` | Keep shaders, JSON, scripts and other non-image files |
+| `--no-cleanup` | Keep everything in the package: shaders, JSON, scripts, sounds and so on |
+| `--overwrite` | For a folder: extract again the wallpapers that are already in the output, instead of skipping them |
 | `--gui` | Open the app even when arguments are given |
 | `--list-wallpapers` | List installed Wallpaper Engine wallpapers and exit |
+
+Errors and warnings go to stderr, the rest to stdout. The last line says `Done!`, or `Finished with errors.` with what failed. The exit code is 0 when every wallpaper was extracted, 1 when one failed, and 130 after Ctrl-C, which keeps the wallpapers already finished.
 
 </details>
 
