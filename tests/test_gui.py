@@ -1,5 +1,6 @@
 """Tests for cross-platform drop/batch helpers, main window batch flow, and multi-select Steam browser."""
 
+import gc
 import json
 import sys
 import tempfile
@@ -7,6 +8,7 @@ import time
 import tkinter as tk
 import types
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
 
@@ -183,6 +185,7 @@ class MainWindowTests(unittest.TestCase):
             tk.Tk().destroy()
         except tk.TclError as e:
             self.skipTest(f"no display: {e}")
+        gc.collect()  # free old Tk interpreters here: Tcl aborts if a worker thread's gc does it
         self.app = gui.App()  # any other Tk error fails the test
         self.app.withdraw()
         self.addCleanup(self.app.destroy)
@@ -306,6 +309,24 @@ class MainWindowTests(unittest.TestCase):
         self.app.add_inputs([fresh])
         self.assertEqual(self.app.input_paths, [fresh / "scene.pkg"])
 
+    def test_steam_dialog_removes_only_steam_wallpapers_from_a_mixed_queue(self):
+        loose = self.tmp / "my_scene.pkg"
+        loose.write_bytes(VALID_PKG)
+        self.app.add_inputs([self.folder, loose])
+
+        def user(dialog):  # stands in for wait_window: unchecks everything and confirms
+            dialog.withdraw()
+            while not dialog._rows:
+                dialog.update()
+            dialog._clear_selection()
+            self.assertEqual(dialog.btn_select.text, "Remove from queue")
+            dialog.btn_select.command()
+        installed = [WallpaperInfo("123", "Night Sky", self.folder, self.folder / "scene.pkg", None, None, "scene")]
+        with mock.patch.object(wallpaper_browser, "find_installed_wallpapers", return_value=installed), \
+                mock.patch.object(self.app, "wait_window", user):
+            self.app.open_wallpaper_browser()
+        self.assertEqual(self.app.input_paths, [loose])
+
     def test_browse_output_is_blocked_while_running(self):
         self.app.is_running = True
         with mock.patch.object(gui.filedialog, "askdirectory") as ask:
@@ -359,6 +380,7 @@ class MainWindowTests(unittest.TestCase):
 class WallpaperBrowserDialogTests(unittest.TestCase):
     def setUp(self):
         try:
+            gc.collect()  # free old Tk interpreters here: Tcl aborts if a worker thread's gc does it
             self.root = tk.Tk()
         except tk.TclError as e:
             self.skipTest(f"no display: {e}")
@@ -385,14 +407,43 @@ class WallpaperBrowserDialogTests(unittest.TestCase):
                 vid.write_bytes(b"")
             self.wps.append(WallpaperInfo(wid, title, folder, pkg, vid, None, wp_type))
 
-    def _open_dialog(self, initial_paths=None):
+    def _open_dialog(self, initial_paths=None, wallpapers=None):
         # Prevent background thread from racing the test; populate synchronously
         with mock.patch.object(wallpaper_browser.threading, "Thread"):
             dialog = wallpaper_browser.WallpaperBrowserDialog(self.root, initial_paths=initial_paths)
         dialog.withdraw()
         self.addCleanup(lambda: dialog.winfo_exists() and dialog.destroy())
-        dialog._populate(self.wps, [None] * len(self.wps))
+        dialog._populate(self.wps if wallpapers is None else wallpapers)
         return dialog
+
+    def _fake_library(self, count):
+        types_ = ("scene", "video", "web", "application")
+        folder = self.tmp / "101"
+        return [
+            WallpaperInfo(
+                str(1000 + i), f"Wallpaper {i:04d}", folder,
+                self.tmp / f"{i}.pkg" if i % 4 < 2 else None, None, None, types_[i % 4],
+            )
+            for i in range(count)
+        ]
+
+    def _press(self, dialog, *keysyms, state=0):
+        """Send keys to the list; a hidden window never has the focus, so call the bound handlers."""
+        with mock.patch.object(dialog, "focus_get", return_value=dialog.canvas):
+            for keysym in keysyms:
+                handler = dialog._on_space if keysym == "space" else dialog._on_move_key
+                handler(types.SimpleNamespace(keysym=keysym, state=state))
+
+    def _run_until(self, dialog, condition, timeout=10):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "the dialog never got there")
+            dialog.update()
+            time.sleep(0.005)
+
+    def _drawn_texts(self, dialog):
+        canvas = dialog.canvas
+        return [canvas.itemcget(i, "text") for i in canvas.find_withtag("row") if canvas.type(i) == "text"]
 
     def test_multi_select_shift_range_search_persistence_and_confirm(self):
         dialog = self._open_dialog(initial_paths=[self.wps[0].asset_path])
@@ -456,6 +507,264 @@ class WallpaperBrowserDialogTests(unittest.TestCase):
             dialog._on_row_click(1, types.SimpleNamespace(state=0))
             self.assertEqual(dialog._selected, {0, 1})
             self.assertEqual(dialog.btn_select.text, "Select 2")
+            # Both check marks are drawn as lines, and no preview is ever asked for
+            lines = [i for i in dialog.canvas.find_withtag("row") if dialog.canvas.type(i) == "line"]
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(self._drawn_texts(dialog).count("No preview"), 4)
+            self.assertTrue(dialog._requests.empty())
+
+    def test_large_library_only_draws_the_rows_in_view(self):
+        dialog = self._open_dialog(wallpapers=self._fake_library(2000))
+        self.assertEqual(len(dialog._visible), 2000)
+        seen = set()
+        for step in range(21):
+            dialog._scroll("moveto", step / 20)
+            self.assertLess(len(dialog.canvas.find_all()), 250)
+            seen.update(self._drawn_texts(dialog))
+        self.assertIn("Wallpaper 0000", seen)
+        self.assertIn("Wallpaper 1999", seen)
+        # Rows are drawings, not widgets: nothing to run out of
+        self.assertEqual(dialog.canvas.winfo_children(), [dialog.message])
+
+    def test_keyboard_moves_scrolls_selects_and_confirms(self):
+        dialog = self._open_dialog(wallpapers=self._fake_library(400))
+        bound = dialog.canvas.bind()
+        for key in ("Up", "Down", "Prior", "Next", "Home", "End"):
+            self.assertIn(f"<Key-{key}>", bound)
+        self.assertIn("<Key-space>", bound)
+        self._press(dialog, "Up")
+        self.assertEqual(dialog._cursor, 0)
+        self._press(dialog, "End")
+        self.assertEqual(dialog._cursor, 399)
+        self.assertIn("Wallpaper 0399", self._drawn_texts(dialog))
+        self._press(dialog, "Down")
+        self.assertEqual(dialog._cursor, 399)
+        dialog.canvas.configure(height=10 * dialog._row_pitch)
+        self._press(dialog, "Prior")
+        self.assertEqual(dialog._cursor, 390)  # a page is what fits, less one row of context
+        self._press(dialog, "Next", "Home")
+        self.assertEqual((dialog._cursor, dialog.canvas.canvasy(0)), (0, 0))
+        for expected in range(1, 60):  # the cursor row stays fully in view all the way
+            self._press(dialog, "Down")
+            top, row = dialog.canvas.canvasy(0), expected * dialog._row_pitch
+            self.assertGreaterEqual(row, top)
+            self.assertLessEqual(row + dialog._row_pitch, top + dialog._view_height() + 1)
+
+        # Space toggles, Shift+Space selects the range, rows with nothing to extract are skipped
+        self._press(dialog, "Home", "space")
+        self.assertEqual(dialog._selected, {0})
+        self._press(dialog, "Down", "Down", "space")
+        self.assertEqual((dialog._cursor, dialog._selected), (2, {0}))
+        self._press(dialog, "Down", "Down", "Down")
+        self._press(dialog, "space", state=0x0001)
+        self.assertEqual(dialog._selected, {0, 1, 4, 5})
+        self._press(dialog, "space")
+        self.assertEqual(dialog._selected, {0, 1, 4})
+
+        with mock.patch.object(dialog, "focus_get", return_value=dialog.canvas):
+            dialog._on_return()
+        self.assertTrue(dialog.confirmed)
+        self.assertEqual([wp.workshop_id for wp in dialog.selected_items], ["1000", "1001", "1004"])
+
+    def test_cursor_row_is_outlined_only_while_the_list_has_the_focus(self):
+        dialog = self._open_dialog()
+
+        def outlines():
+            canvas = dialog.canvas
+            return [canvas.itemcget(i, "outline") for i in canvas.find_withtag("row")
+                    if canvas.type(i) == "rectangle"]
+        self.assertNotIn(wallpaper_browser.TEXT_COLOR, outlines())
+        self._press(dialog, "Down")
+        self.assertEqual(outlines().count(wallpaper_browser.TEXT_COLOR), 1)
+
+    def test_tab_order_is_search_types_list_footer(self):
+        dialog = self._open_dialog()
+        main = dialog.list_frame.master
+        ring = [w for w in main.winfo_children() if w in (
+            dialog.search_box, dialog.type_bar, dialog.list_frame, dialog.btn_select.master)]
+        self.assertEqual(
+            ring, [dialog.search_box, dialog.type_bar, dialog.list_frame, dialog.btn_select.master])
+
+    def test_mouse_picks_rows_by_position(self):
+        dialog = self._open_dialog(wallpapers=self._fake_library(400))
+        dialog._scroll("moveto", 100 / 400)
+        x, y = dialog._thumb_x() + 5, dialog._row_pitch // 2
+
+        def at(row, x=x, state=0):
+            return types.SimpleNamespace(x=x, y=y + row * dialog._row_pitch, state=state)
+        dialog.canvas.winfo_id()  # a hidden canvas gets no events until its native window exists
+        dialog.canvas.event_generate("<Motion>", x=x, y=y)
+        self.assertEqual(dialog.canvas["cursor"], "hand2")
+        dialog.canvas.event_generate("<Button-1>", x=x, y=y)
+        self.assertEqual((dialog._cursor, dialog._selected), (100, {100}))
+        dialog._on_canvas_click(at(2))  # a web wallpaper takes the cursor but can't be picked
+        self.assertEqual((dialog._cursor, dialog._selected), (102, {100}))
+        dialog._on_pointer(at(2).y)
+        self.assertEqual(dialog.canvas["cursor"], "")
+
+        # A second click on the checkbox is a plain click; on the content it picks the wallpaper
+        dialog._on_canvas_double_click(at(0, x=dialog._thumb_x() - 1))
+        self.assertEqual(dialog._selected, set())
+        self.assertFalse(dialog.confirmed)
+        dialog._on_canvas_click(at(1))
+        dialog._on_canvas_double_click(at(1))
+        self.assertTrue(dialog.confirmed)
+        self.assertEqual([wp.workshop_id for wp in dialog.selected_items], ["1101"])
+
+    def test_type_filter_combines_with_search_and_keeps_hidden_selection(self):
+        odd = WallpaperInfo("105", "Epsilon City", self.tmp, self.tmp / "e.pkg", None, None, "h4x0r type")
+        dialog = self._open_dialog(wallpapers=self.wps + [odd])
+        self.assertEqual([b.text for b in dialog._type_buttons.values()], ["All", "Scene", "Video", "Web", "Other"])
+        dialog._on_row_click(0, types.SimpleNamespace(state=0))
+
+        dialog._type_buttons["Other"].command()
+        self.assertEqual(dialog._visible, [4])
+        self.assertEqual(dialog._type_buttons["Other"].variant, "secondary")
+        self.assertEqual(dialog._type_buttons[None].variant, "ghost")
+        self.assertEqual(dialog.btn_select_all.text, "Select shown")
+        self.assertIn("1 of 5 shown", dialog.status_label["text"])
+        self.assertIn("1 hidden", dialog.status_label["text"])
+
+        dialog.search_var.set("city")
+        self.assertEqual(dialog._visible, [4])
+        dialog._type_buttons["Video"].command()
+        self.assertEqual(dialog._visible, [2])
+        dialog._type_buttons["Scene"].command()
+        self.assertEqual(dialog._visible, [])
+        self.assertEqual(dialog.message.winfo_manager(), "place")
+        self._press(dialog, "Down", "End", "space")  # nothing to move over, nothing breaks
+
+        dialog._on_escape()  # clears the search, not the type
+        self.assertEqual((dialog._visible, dialog._cursor), ([0, 1], 0))
+        self.assertEqual(dialog.message.winfo_manager(), "")
+        dialog._type_buttons[None].command()
+        self.assertEqual(dialog._visible, [0, 1, 2, 3, 4])
+        self.assertEqual(dialog._selected, {0})
+
+    def test_type_filter_is_hidden_when_there_is_only_one_type(self):
+        dialog = self._open_dialog(wallpapers=self.wps[:2])
+        self.assertEqual(dialog.type_bar.winfo_manager(), "")
+        self.assertEqual(dialog.search_box.winfo_manager(), "pack")
+
+    def test_clear_queue_is_offered_only_when_it_would_change_the_queue(self):
+        steam, loose = self.wps[0].asset_path, self.tmp / "my_scene.pkg"
+        for queue_, label in (([steam], "Clear queue"), ([steam, loose], "Remove from queue")):
+            dialog = self._open_dialog(initial_paths=queue_)
+            dialog._clear_selection()
+            self.assertEqual((dialog.btn_select.text, dialog.btn_select.variant), (label, "primary"))
+            dialog._on_return()
+            self.assertTrue(dialog.confirmed)
+            self.assertEqual(dialog.selected_items, [])
+
+        dialog = self._open_dialog(initial_paths=[loose])
+        self.assertEqual((dialog.btn_select.text, dialog.btn_select.variant), ("Select", "disabled"))
+        dialog._on_return()
+        self.assertFalse(dialog.confirmed)
+
+    def test_enter_does_not_confirm_before_the_scan_ends(self):
+        with mock.patch.object(wallpaper_browser.threading, "Thread"):
+            dialog = wallpaper_browser.WallpaperBrowserDialog(self.root, [self.wps[0].asset_path])
+        dialog.withdraw()
+        dialog._on_return()
+        self.assertFalse(dialog.confirmed)
+        dialog.destroy()
+
+    def test_long_titles_are_cut_to_one_line(self):
+        self.wps[0].title = "Very long\nname " * 100_000
+        dialog = self._open_dialog()
+        cut = self._drawn_texts(dialog)
+        cut = next(t for t in cut if t.startswith("Very long name"))
+        self.assertTrue(cut.endswith("\u2026"))
+        self.assertLessEqual(dialog._title_font.measure(cut), dialog.canvas.winfo_reqwidth())
+
+    def test_scan_result_and_error_reach_the_window(self):
+        for scan, check in (
+            (mock.Mock(return_value=self.wps), lambda d: len(d._rows) == 4),
+            (mock.Mock(side_effect=OSError("disk gone")), lambda d: d.message_detail["text"] == "disk gone"),
+        ):
+            with mock.patch.object(wallpaper_browser, "find_installed_wallpapers", scan):
+                dialog = wallpaper_browser.WallpaperBrowserDialog(self.root)
+                dialog.withdraw()
+                self._run_until(dialog, lambda: check(dialog))
+                dialog.destroy()
+
+    @unittest.skipUnless(wallpaper_browser.HAS_PILLOW, "needs Pillow")
+    def test_thumbnails_load_for_the_rows_in_view_and_the_cache_is_bounded(self):
+        from PIL import Image
+        library = self._fake_library(600)
+        good = self.tmp / "preview.jpg"
+        Image.new("RGB", (640, 360), "red").save(good)
+        broken = self.tmp / "broken.jpg"
+        broken.write_bytes(b"not an image")
+        for wp in library:
+            wp.preview_path = good
+        library[0].preview_path = broken
+
+        with mock.patch.object(wallpaper_browser, "find_installed_wallpapers", return_value=library), \
+                mock.patch.object(wallpaper_browser, "MAX_CACHED_THUMBNAILS", 30):
+            dialog = wallpaper_browser.WallpaperBrowserDialog(self.root)
+            dialog.withdraw()
+            self.addCleanup(lambda: dialog.winfo_exists() and dialog.destroy())
+            self._run_until(dialog, lambda: dialog._rows)
+            self.assertLess(len(dialog._asked), 40)  # usable before 600 previews are decoded
+            self._run_until(dialog, lambda: dialog._asked <= set(dialog._photos))
+            broken_idx = next(i for i, (_t, wp) in enumerate(dialog._rows) if wp is library[0])
+            self.assertIsNone(dialog._photos[broken_idx])
+            self.assertEqual(self._drawn_texts(dialog).count("No preview"), 1)
+            for step in range(1, 11):
+                dialog._scroll("moveto", step / 10)
+                self._run_until(dialog, lambda: dialog._asked <= set(dialog._photos))
+                self.assertLessEqual(len(dialog._photos), 30)
+
+    def test_worker_drops_requests_for_rows_that_left_the_view(self):
+        requests, results = wallpaper_browser.queue.SimpleQueue(), wallpaper_browser.queue.SimpleQueue()
+        batches = [[(i, self.wps[0]) for i in range(0, 50)], [(99, self.wps[0])], None]
+
+        def load(_wp, _size):
+            requests.put(batches.pop(0))  # the user scrolls while a preview is being decoded
+        requests.put(batches.pop(0))
+        with mock.patch.object(wallpaper_browser, "find_installed_wallpapers", return_value=[]), \
+                mock.patch.object(wallpaper_browser, "_load_thumbnail", load):
+            wallpaper_browser._browser_worker(requests, results, wallpaper_browser.threading.Event(), (96, 54))
+        sent = [results.get_nowait() for _ in range(results.qsize())]
+        self.assertEqual([r[:2] for r in sent], [("wallpapers", []), ("thumbnail", 0), ("thumbnail", 99)])
+
+    @unittest.skipUnless(wallpaper_browser.HAS_PILLOW, "needs Pillow")
+    def test_oversized_previews_are_not_decoded(self):
+        from PIL import Image
+        path = self.tmp / "big.png"
+        Image.new("RGB", (40, 20), "red").save(path)
+        wp = WallpaperInfo("1", "Big", self.tmp, None, None, path, "scene")
+        self.assertEqual(wallpaper_browser._load_thumbnail(wp).size, wallpaper_browser.THUMB_SIZE)
+        with mock.patch.object(wallpaper_browser, "MAX_PREVIEW_PIXELS", 799):
+            self.assertIsNone(wallpaper_browser._load_thumbnail(wp))
+
+    def test_closed_dialog_is_released_and_its_thread_ends(self):
+        before = set(wallpaper_browser.threading.enumerate())
+        with mock.patch.object(wallpaper_browser, "find_installed_wallpapers", return_value=self.wps):
+            dialog = wallpaper_browser.WallpaperBrowserDialog(self.root)
+            dialog.withdraw()
+            ref = weakref.ref(dialog)
+            self._run_until(dialog, lambda: ref()._rows)
+            workers = set(wallpaper_browser.threading.enumerate()) - before
+            dialog._type_buttons["Video"].command()
+            dialog.search_var.set("gamma")
+            # Their finalizers call Tcl, so they must go on this thread and not wait for the gc
+            tk_refs = [weakref.ref(o) for o in (
+                dialog.search_var, dialog._title_font, dialog._detail_font, *dialog._check_images,
+                *(b._image for b in (*dialog._type_buttons.values(), dialog.btn_select, dialog.btn_clear)),
+            ) if o is not None]
+            gc.disable()
+            self.addCleanup(gc.enable)
+            dialog.destroy()
+            self.assertEqual([r() for r in tk_refs if r() is not None], [])
+            del dialog
+        for worker in workers:
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+        self.root.update()
+        gc.collect()
+        self.assertIsNone(ref())
 
 
 if __name__ == "__main__":
