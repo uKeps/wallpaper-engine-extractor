@@ -9,6 +9,25 @@ from pathlib import Path
 from typing import Optional
 
 WALLPAPER_ENGINE_APP_ID = "431960"
+PACKAGE_EXTENSIONS = (".pkg", ".mpkg")  # .mpkg is the package Wallpaper Engine sends to phones
+MAX_JSON_BYTES = 8 * 1024 * 1024
+
+
+def read_json_dict(path: Path) -> dict:
+    """The object in a JSON file, {} if the file is missing, unreadable, malformed or not an object."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(MAX_JSON_BYTES)
+        # detect_encoding also covers a byte order mark and UTF-16
+        data = json.loads(raw.decode(json.detect_encoding(raw), errors="replace"))
+    except (OSError, ValueError, RecursionError):  # RecursionError: thousands of nested brackets
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def read_project(folder: Path) -> dict:
+    """The contents of a wallpaper folder's project.json, {} if there is nothing usable in it."""
+    return read_json_dict(Path(folder) / "project.json")
 
 
 @dataclass
@@ -144,7 +163,7 @@ def _find_preview(folder: Path, project: dict) -> Optional[Path]:
 
 
 def _find_pkg(folder: Path, project: dict) -> Optional[Path]:
-    return _find_file(folder, [project.get("file"), "scene.pkg"], (".pkg",))
+    return _find_file(folder, [project.get("file"), "scene.pkg"], PACKAGE_EXTENSIONS)
 
 
 def _find_video(folder: Path, project: dict) -> Optional[Path]:
@@ -152,21 +171,15 @@ def _find_video(folder: Path, project: dict) -> Optional[Path]:
 
 
 def wallpaper_from_folder(folder: Path) -> Optional[WallpaperInfo]:
-    """Describe one wallpaper folder (a workshop item), or None if it isn't a folder."""
+    """Describe one wallpaper folder (a workshop item), or None if it isn't a folder.
+
+    Never raises because of what is in the folder: one bad item must not hide the others.
+    """
     folder = Path(folder)
-    if not folder.is_dir():
+    if not os.path.isdir(folder):  # unlike Path.is_dir(), never raises on a folder without permission
         return None
 
-    project = {}
-    project_path = folder / "project.json"
-    if project_path.is_file():
-        try:
-            project = json.loads(project_path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, json.JSONDecodeError):
-            project = {}
-    if not isinstance(project, dict):
-        project = {}
-
+    project = read_project(folder)
     raw_title = project.get("title")
     title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else folder.name
     raw_type = project.get("type")
@@ -199,28 +212,29 @@ def find_installed_wallpapers() -> list[WallpaperInfo]:
 
 
 def find_wallpaper_assets(directory: Path) -> tuple[list[tuple[Path, Path]], list[tuple[str, str]]]:
-    """Every (wallpaper folder, .pkg or video) under a directory, like RePKG's -r,
-    plus (title, reason) for the wallpaper folders that have nothing to extract."""
-    folders: set[Path] = set()
-    try:
-        for p in directory.rglob("*"):
-            if p.is_file() and (p.suffix.lower() == ".pkg" or p.name.casefold() == "project.json"):
-                folders.add(p.parent)
-    except OSError:
-        pass
+    """Every (wallpaper folder, package or video) under a directory, like RePKG's -r,
+    plus (title, reason) for the wallpaper folders that have nothing to extract or can't be read."""
+    folders: dict[Path, list[str]] = {}
+    unreadable: list[tuple[str, str]] = []
+
+    def on_error(e: OSError):
+        unreadable.append((Path(e.filename).name, f"can't be read: {e.strerror}"))
+
+    for root, _dirs, names in os.walk(directory, onerror=on_error):
+        names = [n for n in names if n.casefold() == "project.json" or n.lower().endswith(PACKAGE_EXTENSIONS)]
+        if not names:
+            continue
+        if os.access(root, os.X_OK):
+            folders[Path(root)] = names
+        else:  # its files can be listed but not opened
+            unreadable.append((Path(root).name, "can't be read: Permission denied"))
+
     found, skipped = [], []
-    for folder in sorted(folders):
-        has_project = any(
-            p.is_file() and p.name.casefold() == "project.json"
-            for p in _safe_iterdir(folder)
-        )
-        if not has_project:
+    for folder, names in sorted(folders.items()):
+        if not any(n.casefold() == "project.json" for n in names):
             # Loose packages with no wallpaper metadata: each one is its own wallpaper
-            pkgs = sorted(
-                (p for p in _safe_iterdir(folder) if p.is_file() and p.suffix.lower() == ".pkg"),
-                key=lambda p: p.name.casefold(),
-            )
-            found.extend((pkg, pkg) for pkg in pkgs)
+            pkgs = [folder / n for n in sorted(names, key=str.casefold)]
+            found.extend((pkg, pkg) for pkg in pkgs if os.path.isfile(pkg))
             continue
         wallpaper = wallpaper_from_folder(folder)
         if wallpaper is None:
@@ -231,11 +245,7 @@ def find_wallpaper_assets(directory: Path) -> tuple[list[tuple[Path, Path]], lis
             skipped.append((wallpaper.title, f"{wallpaper.wp_type} wallpaper, nothing to extract"))
         else:
             skipped.append((wallpaper.title, "no .pkg or video found"))
+    # Reported only next to other wallpapers: alone, they would hide a folder of loose .tex files
+    if found or skipped:
+        skipped.extend(sorted(unreadable))
     return found, skipped
-
-
-def _safe_iterdir(folder: Path) -> list[Path]:
-    try:
-        return list(folder.iterdir())
-    except OSError:
-        return []
