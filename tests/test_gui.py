@@ -515,6 +515,10 @@ class MainWindowTests(unittest.TestCase):
         self.assertFalse(self.app.log_visible)
         self.assertIn("Done! Extracted 0 of 2", self.app.log_text.get("1.0", "end"))
 
+        # Next to failures, the ones already there come before what a long header cuts off
+        self._run(self.folder, second, self._make_wp("999", "Cut", CUT_PKG))
+        self.assertIn("2 already extracted, 1 failed", self.app.batch_status["text"])
+
         # Only the new one is extracted; other options make them all stale; a single one is always redone
         self._run(self.folder, second, self._make_wp("789", "Dawn"))
         self.assertIn(", 2 already extracted", self.app.batch_status["text"])

@@ -1464,8 +1464,9 @@ class App(*_APP_BASES):
         else:
             parts = [f"{extracted}/{total} extracted"] if extracted else []
             parts += [f"{n} {label}" for n, label in (
-                (failed, "failed"), (partial, "with problems"), (empty, "empty"),
-                (total - len(outcomes), "stopped"), (already, "already extracted"),
+                # What is already there comes right after: cut off, the rest would look lost
+                (already, "already extracted"), (failed, "failed"), (partial, "with problems"), (empty, "empty"),
+                (total - len(outcomes), "stopped"),
             ) if n]
             self._set_batch_status(
                 ", ".join(parts), ERROR_COLOR if failed and not extracted and not already else WARNING_COLOR
