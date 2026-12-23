@@ -1,16 +1,28 @@
 """Core parser and extractor for Wallpaper Engine .pkg files."""
 
+import contextlib
+import errno
+import functools
+import itertools
 import json
 import math
 import os
 import re
 import shutil
 import struct
+import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
 from wallpaper_engine_extractor import tex_parser
+from wallpaper_engine_extractor.steam_finder import (
+    PACKAGE_EXTENSIONS,
+    read_json_dict,
+    read_project,
+    wallpaper_from_folder,
+)
 from wallpaper_engine_extractor.tex_parser import extract_tex_file
 
 try:
@@ -45,14 +57,32 @@ def read_string(data: bytes) -> str:
 
 PACKAGE_ERROR = "Not a Wallpaper Engine package, or the file is damaged"
 
-# Files a wallpaper is made of that are not images; "images only" cleanup deletes these.
-JUNK_EXTENSIONS = {
-    ".json", ".lua", ".vs", ".fs", ".glsl", ".vert", ".frag",
-    ".hlsl", ".fx", ".cfg", ".txt", ".xml",
+# What "images only" cleanup keeps, on top of the images this run made and the textures it couldn't convert
+MEDIA_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tga", ".tif", ".tiff", ".ico", ".dds", ".avif",
+    ".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v",
 }
-MEDIA_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tga", ".mp4", ".webm"}
+
+# Safety limits, far above what real packages use
+MAX_ENTRIES = 100_000
+MAX_NAME_BYTES = 4096
+MAX_COMPONENT_BYTES = 255  # what Linux file systems accept; Windows counts characters, so it takes at least as much
+MAX_FOLDER_DEPTH = 64
 
 WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
+class NothingToExtract(ValueError):
+    """The package is fine, but it is empty or holds nothing the caller asked to keep."""
+
+
+def failure_reason(exc: BaseException) -> str:
+    """Why something failed, in words fit for the user. Never empty."""
+    if isinstance(exc, MemoryError):
+        return "Not enough memory"
+    if isinstance(exc, OSError) and exc.strerror:
+        return f"{exc.strerror}: {exc.filename}" if exc.filename else exc.strerror
+    return str(exc).strip() or type(exc).__name__
 
 
 def read_pascal_string(file: BinaryIO, what: str) -> str:
@@ -65,20 +95,26 @@ def read_pascal_string(file: BinaryIO, what: str) -> str:
     remaining = os.fstat(file.fileno()).st_size - file.tell()
     if length > remaining:
         raise ValueError(f"{PACKAGE_ERROR}: {what} is longer than the file")
+    if length > MAX_NAME_BYTES:
+        raise ValueError(f"{PACKAGE_ERROR}: {what} is too long")
     return read_string(file.read(length))
 
 
 def parse_package(pkg_path: Path) -> PackageInfo:
-    """Parse the .pkg file header and file metadata table."""
+    """Parse the header and file table of a .pkg (PKGV) or .mpkg (PKGM) package."""
     if not pkg_path.is_file():
         raise FileNotFoundError(f"Package file not found: {pkg_path}")
         
     with open(pkg_path, "rb") as f:
         root = read_pascal_string(f, "header")
+        if not root.startswith(("PKGV", "PKGM")):
+            raise ValueError(f"{PACKAGE_ERROR}: wrong signature")
         num_files_bytes = f.read(4)
         if len(num_files_bytes) < 4:
             raise ValueError(f"{PACKAGE_ERROR}: cannot read file count")
         num_files = read_uint32(num_files_bytes)
+        if num_files > MAX_ENTRIES:
+            raise ValueError(f"{PACKAGE_ERROR}: too many files ({num_files})")
         
         files: list[FileEntry] = []
         for _ in range(num_files):
@@ -105,17 +141,13 @@ def wallpaper_output_name(input_path: Path) -> str:
     """
     input_path = Path(input_path)
     folder = input_path if input_path.is_dir() else input_path.parent
-    name = ""
-    try:
-        project = json.loads((folder / "project.json").read_text(encoding="utf-8", errors="replace"))
-        title = project.get("title") if isinstance(project, dict) else None
-        name = title if isinstance(title, str) else ""
-    except (OSError, ValueError):
-        pass
+    title = read_project(folder).get("title")
+    name = title if isinstance(title, str) else ""
     if not name.strip():
         name = folder.name if input_path.is_dir() or folder.name.isdigit() else input_path.stem
 
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip()[:60].rstrip(". ")
+    # A lone surrogate (half an emoji) can't be written in a file name
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f\ud800-\udfff]', "_", name).strip()[:60].rstrip(". ")
     stem, dot, rest = name.partition(".")
     if stem.rstrip().upper() in WINDOWS_RESERVED_NAMES:
         name = f"{stem.rstrip()}_{dot}{rest}"
@@ -139,8 +171,23 @@ def _tex_size(tex_path: Path) -> tuple[int, int]:
         return (0, 0)
 
 
+def _short_component(name: str) -> str:
+    """A file or folder name, shortened (extension kept) if it is too long for the disk.
+
+    Down to 100 bytes, so the whole path has a chance to fit the 260 characters Windows allows.
+    """
+    raw = name.encode("utf-8", "replace")
+    if len(raw) <= MAX_COMPONENT_BYTES:
+        return name
+    tail = f"-{zlib.crc32(raw):08x}{Path(name).suffix[:20]}"
+    return raw[:100 - len(tail.encode("utf-8", "replace"))].decode("utf-8", "ignore") + tail
+
+
 def _inside(folder: Path, rel: str) -> Path:
     """folder/rel without touching the disk, ValueError if it leaves folder.
+
+    Names too long for the disk come back shortened, the same way for a package entry and for the
+    scene files that refer to it.
 
     On Windows an absolute or UNC rel (//host/share/x) replaces folder, and opening it sends the
     user's login hash to that host. Backslashes count as separators everywhere, as on Windows.
@@ -151,7 +198,7 @@ def _inside(folder: Path, rel: str) -> Path:
     path = Path(os.path.normpath(folder / rel.replace("\\", "/")))
     if not path.is_relative_to(folder):
         raise ValueError(f"{rel} is outside the package")
-    return path
+    return folder.joinpath(*map(_short_component, path.relative_to(folder).parts))
 
 
 def _value(v):
@@ -190,6 +237,7 @@ def _scene_main_texture(root: Path, sizes: dict[Path, tuple[int, int]]) -> Path 
     }
     sizes_by_rel = {t.relative_to(root).as_posix().casefold(): t for t in sizes if t.is_relative_to(root)}
 
+    @functools.cache
     def load(rel) -> dict:
         path = _inside(root, rel)
         if not path.is_file():  # a package made on Windows may name files in another case
@@ -228,7 +276,9 @@ def _scene_main_texture(root: Path, sizes: dict[Path, tuple[int, int]]) -> Path 
 
 
 MAX_COMPOSE_DIM = 16384
-MAX_COMPOSE_PIXELS = 16384 * 8192
+MAX_COMPOSE_PIXELS = 8192 * 4320  # an 8K screen; applies to the canvas and to each layer
+MAX_COMPOSE_WORK = 512_000_000  # pixels summed over the layers, about 60 full-screen 4K ones
+MAX_PARENTS = 64
 
 
 def _layer_image_file(imgs: list[Path]) -> Path | None:
@@ -246,7 +296,7 @@ def _valid_obj_id(raw):
 
 
 def _resolve_layer_transform(obj: dict, by_id: dict, default_origin: tuple[float, float]):
-    """Walk an object's parent chain; return None if hidden, else (x, y, sx, sy, rz, alpha)."""
+    """Walk an object's parent chain; return None if hidden or nested too deep, else (x, y, sx, sy, rz, alpha)."""
     chain = []
     seen: set[int] = set()
     cur: dict | None = obj
@@ -257,6 +307,8 @@ def _resolve_layer_transform(obj: dict, by_id: dict, default_origin: tuple[float
         if _value(cur.get("visible")) is False:
             return None
         chain.append(cur)
+        if len(chain) > MAX_PARENTS + 1:
+            return None
         parent_id = _valid_obj_id(cur.get("parent"))
         if parent_id is None:
             break
@@ -321,8 +373,9 @@ def compose_scene_image(root: Path, textures: dict[Path, list[Path]], output_pat
     """Compose multi-layer 2D scenes from scene.json into a single PNG image.
 
     Returns output_path when 2 or more visible image layers were composed, or None if Pillow is
-    unavailable, scene.json is missing/invalid, or the scene has fewer than 2 visible image layers
-    (so single-layer scenes keep their lossless original image via find_main_image).
+    unavailable, scene.json is missing/invalid, the scene is too big to compose, or it has fewer than
+    2 visible image layers (so single-layer scenes keep their lossless original image via
+    find_main_image).
     """
     if not tex_parser.HAS_PILLOW or Image is None:
         return None
@@ -333,6 +386,7 @@ def compose_scene_image(root: Path, textures: dict[Path, list[Path]], output_pat
     }
     tex_by_rel = {t.relative_to(root).as_posix().casefold(): t for t in textures if t.is_relative_to(root)}
 
+    @functools.cache
     def load_json(rel: str) -> dict:
         path = _inside(root, rel)
         if not path.is_file():
@@ -366,7 +420,7 @@ def compose_scene_image(root: Path, textures: dict[Path, list[Path]], output_pat
             if oid is not None:
                 by_id[oid] = o
 
-    layers = []
+    layers, work = [], 0
     default_origin = (canvas_w / 2.0, canvas_h / 2.0)
     for obj in objects:
         if not isinstance(obj, dict) or not isinstance(obj.get("image"), str):
@@ -387,8 +441,31 @@ def compose_scene_image(root: Path, textures: dict[Path, list[Path]], output_pat
         img_path = _layer_image_file(textures[tex])
         if img_path is None or not img_path.is_file():
             continue
+        _wx, _wy, wsx, wsy, wrz, _alpha = transform
+        if abs(wsx) < 1e-6 or abs(wsy) < 1e-6:
+            continue
+        try:
+            with Image.open(img_path) as raw_im:  # reads the header only
+                source_w, source_h = raw_im.size
+        except Exception:
+            continue
+
+        size = _vec(obj.get("size"), 2)
+        base_w = size[0] if (size and size[0] > 0) else float(source_w)
+        base_h = size[1] if (size and size[1] > 0) else float(source_h)
+        tw = max(1, round(abs(base_w * wsx)))
+        th = max(1, round(abs(base_h * wsy)))
+        c_ang, s_ang = (math.cos(wrz), math.sin(wrz)) if abs(wrz) > 1e-4 else (1.0, 0.0)
+        rot_w = abs(tw * c_ang) + abs(th * s_ang)
+        rot_h = abs(tw * s_ang) + abs(th * c_ang)
+        if any(w > MAX_COMPOSE_DIM or h > MAX_COMPOSE_DIM or w * h > MAX_COMPOSE_PIXELS
+               for w, h in ((tw, th), (rot_w, rot_h))):
+            continue
+        work += max(tw * th, rot_w * rot_h, source_w * source_h)
+        if work > MAX_COMPOSE_WORK:
+            return None
         blending = str(_value(pass0.get("blending")) or "translucent").strip().lower()
-        layers.append((obj, img_path, transform, blending))
+        layers.append((obj, img_path, transform, blending, tw, th))
 
     if len(layers) < 2:
         return None
@@ -398,21 +475,13 @@ def compose_scene_image(root: Path, textures: dict[Path, list[Path]], output_pat
     canvas = Image.new("RGBA", (canvas_w, canvas_h), (*bg_rgb, 255))
 
     rendered = 0
-    for obj, img_path, (wx, wy, wsx, wsy, wrz, walpha), blending in layers:
-        if abs(wsx) < 1e-6 or abs(wsy) < 1e-6:
-            continue
+    for obj, img_path, (wx, wy, wsx, wsy, wrz, walpha), blending, tw, th in layers:
         try:
             with Image.open(img_path) as raw_im:
                 layer = raw_im.convert("RGBA")
+        except MemoryError:
+            raise  # composing without this layer would give a wrong image
         except Exception:
-            continue
-
-        size = _vec(obj.get("size"), 2)
-        base_w = size[0] if (size and size[0] > 0) else float(layer.width)
-        base_h = size[1] if (size and size[1] > 0) else float(layer.height)
-        tw = max(1, round(abs(base_w * wsx)))
-        th = max(1, round(abs(base_h * wsy)))
-        if tw > MAX_COMPOSE_DIM or th > MAX_COMPOSE_DIM or tw * th > MAX_COMPOSE_PIXELS:
             continue
 
         if wsx < 0:
@@ -437,10 +506,6 @@ def compose_scene_image(root: Path, textures: dict[Path, list[Path]], output_pat
         dy = -th / 2.0 if "top" in align else (th / 2.0 if "bottom" in align else 0.0)
         if abs(wrz) > 1e-4:
             c_ang, s_ang = math.cos(wrz), math.sin(wrz)
-            rot_w = abs(tw * c_ang) + abs(th * s_ang)
-            rot_h = abs(tw * s_ang) + abs(th * c_ang)
-            if rot_w > MAX_COMPOSE_DIM or rot_h > MAX_COMPOSE_DIM or rot_w * rot_h > MAX_COMPOSE_PIXELS:
-                continue
             cx = wx + dx * c_ang - dy * s_ang
             cy_up = wy + dx * s_ang + dy * c_ang
             layer = layer.rotate(math.degrees(wrz), resample=Image.Resampling.BICUBIC, expand=True)
@@ -501,160 +566,451 @@ def find_main_image(root: Path, textures: dict[Path, list[Path]]) -> Path | None
     return images.get(tex)
 
 
+MARKER_NAME = ".wallpaper-extractor.json"  # written last in every output folder: whose it is and how it was made
+TEMP_PREFIX = ".wee-"
+MOVE_ATTEMPTS = 5  # on Windows an antivirus may hold a new file for a moment
+MOVE_DELAY = 0.2
+# Errors of the disk, not of one file: every other file would fail too
+DISK_ERRORS = {getattr(errno, name) for name in ("ENOSPC", "EDQUOT", "EROFS", "EIO") if hasattr(errno, name)}
+
+
+def _raise_if_disk_error(exc: BaseException):
+    if isinstance(exc, OSError) and exc.errno in DISK_ERRORS:
+        raise exc
+
+
+def resolve_output_dir(output_dir: Path) -> Path:
+    """The real path of an output folder that may not exist yet, ValueError if a file is in its place."""
+    dest = Path(output_dir).resolve()
+    nearest = next((p for p in (dest, *dest.parents) if os.path.exists(p)), None)
+    if nearest and not os.path.isdir(nearest):
+        raise ValueError(f"Can't use {output_dir} as the output folder: {nearest.name} is a file")
+    return dest
+
+
+@contextlib.contextmanager
+def staging_folder(dest: Path):
+    """A temporary folder on the same disk as dest, always gone at the end, even on Ctrl-C.
+
+    It sits inside dest if that exists, else beside it. The name is short because of the Windows path
+    limit, and fixed for each output so the next run removes what a killed process left.
+    """
+    name = f"{TEMP_PREFIX}{zlib.crc32(dest.name.encode('utf-8', 'surrogatepass')):08x}"
+    home = dest if dest.is_dir() else dest.parent
+    stage = home / name
+    created: list[Path] = []
+    try:
+        try:
+            for parent in reversed([home, *home.parents]):
+                if not os.path.isdir(parent):
+                    parent.mkdir()
+                    created.append(parent)
+            for leftover in {stage, dest.parent / name}:
+                shutil.rmtree(leftover, ignore_errors=True)
+            stage.mkdir()
+        except OSError as e:
+            raise OSError(e.errno, e.strerror, str(dest)) from e
+        yield stage
+    except OSError as e:
+        if isinstance(e.filename, str):  # the user never sees the temporary folder
+            e.filename = e.filename.replace(str(stage), str(dest))
+        raise
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+        for parent in reversed(created):
+            with contextlib.suppress(OSError):
+                parent.rmdir()  # only if still empty
+
+
+def _move(source: Path, target: Path, attempts: int = MOVE_ATTEMPTS):
+    for left in reversed(range(attempts)):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(MOVE_DELAY)
+
+
+def find_clashes(dest: Path, files: list[str], source: Path) -> dict[str, str]:
+    """{file: reason} for the staged files that can't go into an output folder that already exists."""
+    clashes = {}
+    for rel in files if dest.is_dir() else ():
+        target = dest / rel
+        parent = target.parent.resolve()
+        if not parent.is_relative_to(dest):
+            clashes[rel] = "a link in the output folder leads outside of it"
+            continue
+        while not os.path.lexists(parent):
+            parent = parent.parent
+        if not os.path.isdir(parent):
+            clashes[rel] = f"a file named {parent.name} is in the way"
+        elif os.path.isdir(target) and not os.path.islink(target):
+            clashes[rel] = "a folder with the same name is in the way"
+        elif os.path.exists(target) and os.path.samefile(target, source):
+            clashes[rel] = "it would overwrite the wallpaper being extracted"
+    return clashes
+
+
+def publish(stage: Path, dest: Path, files: list[str], marker: dict) -> dict[str, str]:
+    """Move the finished files from the staging folder to dest, with their marker.
+
+    A new dest appears all at once. In an existing one the files are replaced one by one and nothing
+    else is touched. Returns {file: reason} for the ones that couldn't be moved; raises if none could.
+    """
+    def save_marker(folder: Path, **changes):
+        staged = stage / MARKER_NAME
+        staged.write_text(json.dumps({**marker, "files": files, **changes}), encoding="utf-8")
+        if folder != stage:
+            _move(staged, folder / MARKER_NAME)
+
+    if not dest.is_dir():
+        save_marker(stage)
+        _move(stage, dest)
+        return {}
+
+    # Incomplete until every file is in place, so an interruption can't pass for a finished extraction
+    save_marker(dest, files=[], complete=False)
+    failures: dict[str, str] = {}
+    attempts = MOVE_ATTEMPTS
+    for rel in files:
+        target = dest / rel
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _move(stage / rel, target, attempts)
+        except OSError as e:
+            _raise_if_disk_error(e)
+            failures[rel] = e.strerror or failure_reason(e)
+            if isinstance(e, PermissionError):
+                attempts = 1  # waiting again for each of the other files could take minutes
+    if failures and len(failures) == len(files):
+        raise ValueError(f"Couldn't save any file to {dest}: {next(iter(failures.values()))}")
+    save_marker(dest, files=[rel for rel in files if rel not in failures],
+                complete=marker["complete"] and not failures)
+    return failures
+
+
+def wallpaper_key(input_path: Path) -> str:
+    """What identifies a wallpaper from one run to the next, given its package, video or folder.
+
+    The Workshop ID if its folder is named with one and has a project.json, else its full path.
+    """
+    input_path = Path(input_path)
+    folder = input_path if input_path.is_dir() else input_path.parent
+    if folder.name.isdigit() and os.path.isfile(folder / "project.json"):
+        return folder.name
+    if folder == input_path:
+        wallpaper = wallpaper_from_folder(folder)
+        input_path = (wallpaper and wallpaper.asset_path) or input_path
+    return os.path.normcase(input_path.resolve())
+
+
+def output_marker(source: Path, options: dict | None = None) -> dict:
+    """The marker for an extraction of source, before its files and its result are known."""
+    stat = source.stat()
+    return {"owner": wallpaper_key(source), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "options": options}
+
+
+def output_owner(output_dir: Path) -> str | None:
+    """The wallpaper_key() of the wallpaper extracted into this folder, None if there is no marker to tell."""
+    owner = read_json_dict(Path(output_dir) / MARKER_NAME).get("owner")
+    return owner if isinstance(owner, str) else None
+
+
+def is_extracted(
+    input_path: Path,
+    output_dir: Path,
+    extract_tex: bool = True,
+    extract_all_mipmaps: bool = False,
+    cleanup_non_images: bool = False,
+) -> bool:
+    """Whether output_dir already holds everything extracting this package or video would give.
+
+    True only for the same wallpaper, unchanged since, extracted with the same options (they don't
+    matter for a video) and without any problem, with all its files still there.
+    """
+    input_path, output_dir = Path(input_path), Path(output_dir)
+    marker = read_json_dict(output_dir / MARKER_NAME)
+    options = None
+    if input_path.suffix.lower() in PACKAGE_EXTENSIONS:
+        options = _package_options(extract_tex, extract_all_mipmaps, cleanup_non_images)
+    try:
+        expected = output_marker(input_path, options)
+        files = marker.get("files")
+        return (
+            marker.get("complete") is True
+            and all(marker.get(k) == v for k, v in expected.items())
+            and isinstance(files, list) and bool(files)
+            and all(os.path.isfile(_inside(output_dir, rel)) for rel in files)
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _package_options(extract_tex: bool, extract_all_mipmaps: bool, cleanup_non_images: bool) -> dict:
+    return {
+        "extract_tex": bool(extract_tex),
+        "extract_all_mipmaps": bool(extract_all_mipmaps),
+        "cleanup_non_images": bool(cleanup_non_images),
+    }
+
+
+def _is_free(folder: Path, key: str) -> bool:
+    """Whether a wallpaper may be extracted into folder without mixing with something else."""
+    if not os.path.lexists(folder):  # also when output_root itself can't be used: extracting will say why
+        return True
+    try:
+        if all(name.startswith(TEMP_PREFIX) for name in os.listdir(folder)):
+            return True
+    except OSError:
+        return False
+    return output_owner(folder) == key
+
+
+def plan_outputs(inputs: list[Path], output_root: Path) -> list[tuple[Path, Path]]:
+    """Give each wallpaper its own folder under output_root: [(input, output folder), ...].
+
+    The folder is the wallpaper's title, else "title (its folder)", else "title (2)" and so on. A name
+    is taken when another input of this call has it (in any case), or when that folder already exists
+    with something else in it. A wallpaper extracted before gets its own folder back. Loose .tex files
+    leave no marker, so for them only the other inputs of the call count.
+    """
+    used: set[str] = set()
+    jobs: list[tuple[Path, Path]] = []
+    for input_path in map(Path, inputs):
+        key = None if input_path.suffix.lower() == ".tex" else wallpaper_key(input_path)
+        base = wallpaper_output_name(input_path)
+        tag = (input_path if input_path.is_dir() else input_path.parent).name
+
+        def is_available(name: str) -> bool:
+            return name.casefold() not in used and (key is None or _is_free(Path(output_root) / name, key))
+
+        names = itertools.chain(
+            [base],
+            [_short_component(f"{base} ({tag})")] if tag and tag.casefold() != base.casefold() else [],
+            (f"{base} ({n})" for n in itertools.count(2)),
+        )
+        name = next(n for n in names if is_available(n))
+        used.add(name.casefold())
+        jobs.append((input_path, Path(output_root) / name))
+    return jobs
+
+
 def extract_package(
     pkg_path: Path,
     output_dir: Path | None = None,
     extract_tex: bool = True,
     extract_all_mipmaps: bool = False,
     cleanup_non_images: bool = False,
-    log_callback=None
+    log_callback=None,
+    problems: list[str] | None = None,
 ) -> list[Path]:
-    """Extract all files from a Wallpaper Engine .pkg package.
-    
+    """Extract all files from a Wallpaper Engine .pkg or .mpkg package.
+
+    Everything is written to a temporary folder first and moved to output_dir at the end, so a failed
+    or interrupted extraction leaves nothing behind. To cancel one, raise from log_callback: whatever
+    it raises comes out of this function, with nothing extracted.
+
     Args:
-        pkg_path: Path to the .pkg file.
+        pkg_path: Path to the package.
         output_dir: Optional output directory. Defaults to a folder named after the package.
         extract_tex: If True, automatically convert .tex files to standard images.
         extract_all_mipmaps: If True, convert all mipmap sizes of .tex files.
-        cleanup_non_images: If True, delete the non-image files this run extracted and keep only converted wallpapers.
+        cleanup_non_images: If True, keep only images, videos and the textures that couldn't be converted.
         log_callback: Optional callable for logging progress (e.g. log_callback(message)).
-        
+        problems: Optional list that receives "<file>: <reason>" for each file that was skipped or
+            couldn't be converted.
+
     Returns:
         List of paths to the extracted/converted files.
 
     Raises:
+        NothingToExtract: If the package is empty, or nothing is left after the cleanup.
         ValueError: If the package is damaged, or it has textures and none of them could be decoded.
     """
     pkg_path = Path(pkg_path)
     if output_dir is None:
-        # Default to a folder next to the .pkg
+        # Default to a folder next to the package
         output_dir = pkg_path.parent / f"{pkg_path.stem}_extracted"
-    else:
-        output_dir = Path(output_dir)
-        
-    def log(msg: str):
-        if log_callback:
-            log_callback(msg)
-        else:
-            print(msg)
-            
+    dest = resolve_output_dir(output_dir)
+    log = log_callback or print
+    problems = [] if problems is None else problems
+    earlier_problems = len(problems)
+
+    def report(name: str, reason: str):
+        problems.append(f"{name}: {reason}")
+
     log(f"Reading package metadata for {pkg_path.name}...")
     info = parse_package(pkg_path)
+    marker = output_marker(pkg_path, _package_options(extract_tex, extract_all_mipmaps, cleanup_non_images))
     log(f"Found {len(info.files)} files inside package ({info.root})")
+    if not info.files:
+        raise NothingToExtract("Nothing to extract: the package is empty")
 
-    # Only after a successful parse, so a damaged package leaves no empty folder behind
-    output_dir.mkdir(parents=True, exist_ok=True)
-    base_path = output_dir.resolve()
-    
-    extracted_paths: list[Path] = []
-    created_dirs: set[Path] = set()
-    tex_files_to_convert: list[Path] = []
-    
-    # 1. Extract raw files from the package
-    with open(pkg_path, "rb") as pkg_file:
-        pkg_size = os.fstat(pkg_file.fileno()).st_size
-        for i, file_entry in enumerate(info.files):
-            try:
-                # resolve() only once the name stays inside: on Windows it opens the path (see _inside)
-                file_path = _inside(base_path, file_entry.name).resolve()
-            except ValueError:
-                file_path = base_path
-            if not file_path.is_relative_to(base_path) or file_path == base_path:
-                log(f"Skipping unsafe path in package: {file_entry.name}")
-                continue
-            for parent in file_path.parents:
-                if parent == base_path or parent.exists():
-                    break
-                created_dirs.add(parent)
-            file_path.parent.mkdir(parents=True, exist_ok=True)
-            
-            log(f"[{i+1}/{len(info.files)}] Extracting: {file_entry.name}")
-            if info.data_offset + file_entry.offset + file_entry.length > pkg_size:
-                raise ValueError(f"{PACKAGE_ERROR}: {file_entry.name} is cut off")
-            pkg_file.seek(info.data_offset + file_entry.offset)
-            data = pkg_file.read(file_entry.length)
-            if len(data) < file_entry.length:
-                raise ValueError(f"{PACKAGE_ERROR}: {file_entry.name} is cut off")
-            
-            with open(file_path, "wb") as f:
-                f.write(data)
-                
-            extracted_paths.append(file_path)
-            
-            if file_path.suffix.lower() == ".tex":
-                tex_files_to_convert.append(file_path)
-                
-    # 2. Convert .tex files to standard images if requested
-    converted_image_paths: list[Path] = []
-    converted_tex: dict[Path, list[Path]] = {}
-    if extract_tex and tex_files_to_convert:
-        log(f"Converting {len(tex_files_to_convert)} .tex file(s) to standard images...")
-        for tex_path in tex_files_to_convert:
-            try:
-                log(f"Decoding texture: {tex_path.relative_to(base_path)}")
-                imgs = extract_tex_file(tex_path, tex_path.parent, extract_all_mipmaps, log_callback=log)
-                converted_image_paths.extend(imgs)
-                converted_tex[tex_path] = imgs
-            except Exception as e:
-                log(f"Error converting texture {tex_path.name}: {e}")
-                
-    # Combine lists
-    all_paths = list(dict.fromkeys(extracted_paths + converted_image_paths))
+    # Never call log() inside a try that swallows exceptions: what it raises must stop the extraction
+    with staging_folder(dest) as stage:
+        def reason_for(e: Exception) -> str:
+            return failure_reason(e).replace(str(stage), str(dest))
 
-    # A ready-to-use image at the top of the folder, built before cleanup deletes scene.json:
-    # compose multi-layer 2D scenes when possible, else copy the main background texture.
-    # Best effort: a composition error falls back to find_main_image and never fails extraction.
-    composed_copy = base_path / f"{wallpaper_output_name(pkg_path)}.png"
-    composed_ok = False
-    try:
-        if compose_scene_image(base_path, converted_tex, composed_copy):
-            if composed_copy not in all_paths:
-                all_paths.append(composed_copy)
-            log(f"Composed wallpaper: {composed_copy.name}")
-            composed_ok = True
-    except Exception as e:
-        log(f"Couldn't compose scene layers: {e}")
-    if not composed_ok:
-        try:
-            main_image = find_main_image(base_path, converted_tex)
-            if main_image:
-                main_copy = base_path / f"{wallpaper_output_name(pkg_path)}{main_image.suffix}"
-                if main_copy not in all_paths:
-                    shutil.copyfile(main_image, main_copy)
-                    all_paths.append(main_copy)
-                    log(f"Main image: {main_copy.name}")
-        except Exception as e:
-            log(f"Couldn't pick the main image: {e}")
-    
-    # 3. Clean up non-image files if requested. Only files this run wrote are touched,
-    # and a .tex is only removed once it was converted, so nothing is lost.
-    if cleanup_non_images:
-        log("Cleaning up non-image files...")
-        converted = set(converted_tex)
-        kept_paths: list[Path] = []
-        for file_path in all_paths:
-            if file_path.suffix.lower() in JUNK_EXTENSIONS or file_path in converted:
+        extracted_paths: list[Path] = []
+        tex_files: dict[Path, str] = {}  # .tex on disk -> its name in the package
+
+        # 1. Extract raw files from the package
+        with open(pkg_path, "rb") as pkg_file:
+            pkg_size = os.fstat(pkg_file.fileno()).st_size
+            written = 0
+            for i, entry in enumerate(info.files):
                 try:
-                    file_path.unlink()
-                except OSError:
-                    kept_paths.append(file_path)
-            else:
-                kept_paths.append(file_path)
-                    
-        # Remove the folders this run created that ended up empty, deepest first
-        for directory in sorted(created_dirs, key=lambda d: len(d.parts), reverse=True):
-            try:
-                directory.rmdir()
-            except OSError:
-                pass
-        all_paths = kept_paths
+                    file_path = _inside(stage, entry.name)
+                    depth = len(file_path.relative_to(stage).parts)
+                    if depth <= MAX_FOLDER_DEPTH + 1:
+                        # resolve() only once the name stays inside: on Windows it opens the path (see _inside)
+                        file_path = file_path.resolve()
+                except ValueError:
+                    file_path = stage
+                if not file_path.is_relative_to(stage) or file_path == stage:
+                    report(entry.name, "unsafe path")
+                    log(f"Skipping unsafe path in package: {entry.name}")
+                    continue
 
-    log(f"Saved {len(all_paths)} file(s) to {output_dir}")
-    failed = len(tex_files_to_convert) - len(converted_tex) if extract_tex else 0
-    if failed:
-        log(f"{failed} of {len(tex_files_to_convert)} texture(s) couldn't be converted")
-        has_media = any(p.suffix.lower() in MEDIA_EXTENSIONS for p in all_paths)
-        if not converted_tex and not has_media:
-            raise ValueError("Couldn't decode any image in this wallpaper")
-        
-    return all_paths
+                log(f"[{i+1}/{len(info.files)}] Extracting: {entry.name}")
+                if info.data_offset + entry.offset + entry.length > pkg_size:
+                    raise ValueError(f"{PACKAGE_ERROR}: {entry.name} is cut off")
+
+                reason = None
+                if depth > MAX_FOLDER_DEPTH + 1:
+                    reason = "too many nested folders"
+                elif file_path.relative_to(stage).parts[0].casefold().startswith(MARKER_NAME):
+                    reason = "this name is reserved"
+                elif written + entry.length > pkg_size:
+                    # Entries that share the same bytes: a tiny package could fill the disk
+                    reason = "the files add up to more than the package holds"
+                else:
+                    pkg_file.seek(info.data_offset + entry.offset)
+                    data = pkg_file.read(entry.length)
+                    if len(data) < entry.length:
+                        raise ValueError(f"{PACKAGE_ERROR}: {entry.name} is cut off")
+                    try:
+                        file_path.parent.mkdir(parents=True, exist_ok=True)
+                        file_path.write_bytes(data)
+                    except (OSError, ValueError) as e:
+                        _raise_if_disk_error(e)
+                        reason = getattr(e, "strerror", None) or failure_reason(e)
+                        with contextlib.suppress(OSError):
+                            file_path.unlink()  # half-written
+                if reason:
+                    report(entry.name, reason)
+                    log(f"Skipping {entry.name}: {reason}")
+                    continue
+
+                written += entry.length
+                extracted_paths.append(file_path)
+                if file_path.suffix.lower() == ".tex":
+                    tex_files[file_path] = entry.name
+
+        # 2. Convert .tex files to standard images if requested
+        converted_image_paths: list[Path] = []
+        converted_tex: dict[Path, list[Path]] = {}
+        first_tex_error = None
+        if extract_tex and tex_files:
+            log(f"Converting {len(tex_files)} .tex file(s) to standard images...")
+            for tex_path, name in tex_files.items():
+                log(f"Decoding texture: {tex_path.relative_to(stage)}")
+                messages: list[str] = []
+                try:
+                    imgs = extract_tex_file(tex_path, tex_path.parent, extract_all_mipmaps, log_callback=messages.append)
+                    converted_image_paths.extend(imgs)
+                    converted_tex[tex_path] = imgs
+                except Exception as e:
+                    _raise_if_disk_error(e)
+                    reason = reason_for(e)
+                    first_tex_error = first_tex_error or reason
+                    report(name, reason)
+                    messages.append(f"Error converting texture {tex_path.name}: {reason}")
+                for message in messages:
+                    log(message)
+
+        # Combine lists
+        all_paths = list(dict.fromkeys(extracted_paths + converted_image_paths))
+
+        # A ready-to-use image at the top of the folder, built before cleanup deletes scene.json:
+        # compose multi-layer 2D scenes when possible, else copy the main background texture.
+        # Best effort: a composition error falls back to find_main_image and never fails extraction.
+        title = wallpaper_output_name(pkg_path)
+        main_copy = message = None
+        composed_copy = stage / f"{title}.png"
+        try:
+            main_copy = compose_scene_image(stage, converted_tex, composed_copy)
+            if main_copy:
+                message = f"Composed wallpaper: {composed_copy.name}"
+        except Exception as e:
+            _raise_if_disk_error(e)
+            message = f"Couldn't compose scene layers: {reason_for(e)}"
+            if composed_copy not in all_paths:
+                composed_copy.unlink(missing_ok=True)  # half-written
+        if message:
+            log(message)
+        if not main_copy:
+            message = None
+            try:
+                main_image = find_main_image(stage, converted_tex)
+                if main_image and (copy := stage / f"{title}{main_image.suffix}") not in all_paths:
+                    shutil.copyfile(main_image, copy)
+                    main_copy = copy
+                    message = f"Main image: {copy.name}"
+            except Exception as e:
+                _raise_if_disk_error(e)
+                message = f"Couldn't pick the main image: {reason_for(e)}"
+            if message:
+                log(message)
+        if main_copy and main_copy not in all_paths:
+            all_paths.append(main_copy)
+
+        # 3. Clean up non-image files if requested. A .tex is only removed once it was converted, so nothing is lost.
+        if cleanup_non_images:
+            log("Cleaning up non-image files...")
+            made_here = {*converted_image_paths, main_copy}
+            kept_paths: list[Path] = []
+            for file_path in all_paths:
+                suffix = file_path.suffix.lower()
+                if file_path not in made_here and suffix not in MEDIA_EXTENSIONS and (
+                        suffix != ".tex" or file_path in converted_tex):
+                    try:
+                        file_path.unlink(missing_ok=True)
+                        continue
+                    except OSError:
+                        pass
+                kept_paths.append(file_path)
+            all_paths = kept_paths
+        for folder, _dirs, _files in os.walk(stage, topdown=False):
+            if folder != str(stage):
+                with contextlib.suppress(OSError):
+                    os.rmdir(folder)  # only if empty
+
+        failed = len(tex_files) - len(converted_tex) if extract_tex else 0
+        if failed:
+            log(f"{failed} of {len(tex_files)} texture(s) couldn't be converted")
+            has_media = any(p.suffix.lower() in MEDIA_EXTENSIONS for p in all_paths)
+            if not converted_tex and not has_media:
+                raise ValueError(f"Couldn't decode any image in this wallpaper: {first_tex_error}")
+
+        # 4. Move the result to the output folder
+        files = [p.relative_to(stage).as_posix() for p in all_paths]
+        clashes = find_clashes(dest, files, pkg_path)
+        for rel, reason in clashes.items():
+            report(rel, reason)
+            log(f"Skipping {rel}: {reason}")
+        files = [rel for rel in files if rel not in clashes]
+        if not files:
+            if len(problems) > earlier_problems:
+                raise ValueError(f"Nothing could be extracted: {problems[earlier_problems]}")
+            raise NothingToExtract("Nothing to extract: no image or video in this wallpaper")
+        # Logged before the move: after it, a log_callback that raises could no longer undo the extraction
+        log(f"Saved {len(files)} file(s) to {output_dir}")
+        failures = publish(stage, dest, files, {**marker, "complete": len(problems) == earlier_problems})
+        for rel, reason in failures.items():
+            report(rel, reason)
+            log(f"Couldn't save {rel}: {reason}")
+
+    return [dest / rel for rel in files if rel not in failures]
