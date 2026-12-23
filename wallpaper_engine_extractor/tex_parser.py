@@ -15,6 +15,7 @@ implementation: RePKG.Application/Texture/Tex*Reader.cs.
 
 import io
 import math
+import os
 import struct
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -46,7 +47,26 @@ FIF_EXTENSIONS = (
     "bmp ico jpg jng koa lbm mng pbm pbm pcd pcx pgm pgm png ppm ppm ras tga tif wbmp "
     "psd cut xbm xpm dds gif hdr g3 sgi exr j2k jp2 pfm pict raw mp4"
 ).split()
-IMAGE_SIGNATURES = ((b"\x89PNG\r\n\x1a\n", "png"), (b"\xFF\xD8\xFF", "jpg"), (b"GIF8", "gif"), (b"BM", "bmp"))
+IMAGE_SIGNATURES = (
+    (b"\x89PNG\r\n\x1a\n", "png"),
+    (b"\xFF\xD8\xFF", "jpg"),
+    (b"GIF8", "gif"),
+    (b"BM", "bmp"),
+)
+# Additional known signatures accepted when validating embedded image payloads (D7)
+_EXTRA_EMBEDDED_SIGNATURES = (
+    b"DDS ",
+    b"II*\x00",
+    b"MM\x00*",
+    b"8BPS",
+    b"v/1\x01",
+    b"#?RADIANCE",
+    b"\x00\x00\x01\x00",
+    b"\x00\x00\x00\x0cjP  ",
+    b"\xff\x4f\xff\x51",
+)
+# FreeImage formats that must begin with a recognized image signature (headerless formats like TGA/RAW are excluded)
+_MAGIC_REQUIRED_FIFS = {0, 1, 2, 13, 18, 20, 24, 25, 26, 29, 30, 31}
 
 # Safety limits (RePKG uses 250_000_000, but Wallpaper Engine emits 8192x8192 RGBA8888
 # animated sprite sheets = 268,435,456 bytes = 256 MiB, so allow up to 512 MiB per mipmap,
@@ -470,6 +490,13 @@ def create_bmp(width: int, height: int, bgra_data: bytes) -> bytes:
     return bytes(bmp)
 
 
+def _check_safe_target(output_dir: Path, path: Path) -> None:
+    """Refuse to write through a symlink in output_dir (prevents overwriting files outside it)."""
+    root = output_dir.resolve()
+    if os.path.islink(path) or not path.resolve().is_relative_to(root):
+        raise ValueError(f"Can't save {path.name}: a link in the output folder leads outside of it")
+
+
 def _save_rgba(rgba: bytes, width: int, height: int, output_dir: Path, name: str, written: list[Path]) -> None:
     """Save RGBA pixels as PNG with Pillow, or as a hand-built 32-bit BMP without it.
 
@@ -478,6 +505,7 @@ def _save_rgba(rgba: bytes, width: int, height: int, output_dir: Path, name: str
     """
     if HAS_PILLOW:
         path = output_dir / f"{name}.png"
+        _check_safe_target(output_dir, path)
         image = Image.frombytes("RGBA", (width, height), rgba)
         with path.open("wb") as out:
             written.append(path)
@@ -486,13 +514,26 @@ def _save_rgba(rgba: bytes, width: int, height: int, output_dir: Path, name: str
     bgra = bytearray(rgba)
     bgra[0::4], bgra[2::4] = rgba[2::4], rgba[0::4]
     path = output_dir / f"{name}.bmp"
-    _write_file(path, create_bmp(width, height, bytes(bgra)), written)
+    _write_file(output_dir, path, create_bmp(width, height, bytes(bgra)), written)
 
 
-def _write_file(path: Path, data: bytes, written: list[Path]) -> None:
+def _write_file(output_dir: Path, path: Path, data: bytes, written: list[Path]) -> None:
+    _check_safe_target(output_dir, path)
     with path.open("wb") as out:
         written.append(path)
         out.write(data)
+
+
+def _is_webp(data: bytes) -> bool:
+    return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
+def _has_known_image_signature(data: bytes) -> bool:
+    return (
+        any(data.startswith(sig) for sig, _ext in IMAGE_SIGNATURES)
+        or _is_webp(data)
+        or any(data.startswith(sig) for sig in _EXTRA_EMBEDDED_SIGNATURES)
+    )
 
 
 def _image_extension(data: bytes, image_format: int) -> str:
@@ -500,6 +541,10 @@ def _image_extension(data: bytes, image_format: int) -> str:
     for signature, ext in IMAGE_SIGNATURES:
         if data.startswith(signature):
             return ext
+    if _is_webp(data):
+        return "webp"
+    if image_format in _MAGIC_REQUIRED_FIFS and not _has_known_image_signature(data):
+        raise ValueError(f"Embedded {FIF_EXTENSIONS[image_format].upper()} image is damaged or not an image")
     return FIF_EXTENSIONS[image_format]
 
 
@@ -575,8 +620,9 @@ def _plan_gif(info: TexInfo) -> dict[int, list[tuple]]:
     return plan
 
 
-def _save_gif(frames: dict[int, tuple], path: Path, written: list[Path]) -> None:
+def _save_gif(frames: dict[int, tuple], output_dir: Path, path: Path, written: list[Path]) -> None:
     """Assemble the {index: (image, duration)} frames into an animated GIF (RePKG's ConvertToGif)."""
+    _check_safe_target(output_dir, path)
     images, durations = zip(*(frames[idx] for idx in sorted(frames)))
     with path.open("wb") as out:
         written.append(path)
@@ -595,7 +641,7 @@ def _save_mipmap(info: TexInfo, mip: Mipmap, output_dir: Path, name: str, add_si
         # Embedded image file (PNG/JPG/...), written as-is
         if add_size:
             name += f"_{mip.width}x{mip.height}"
-        _write_file(output_dir / f"{name}.{_image_extension(data, info.image_format)}", data, written)
+        _write_file(output_dir, output_dir / f"{name}.{_image_extension(data, info.image_format)}", data, written)
     else:
         width, height = _crop_size(info, mip)
         data = decode_pixels(info.format, mip.width, mip.height, data)
@@ -629,7 +675,7 @@ def _extract(tex_path: Path, output_dir: Path, all_mipmaps: bool, log, written: 
     created += [folder for folder in (output_dir, *output_dir.parents) if not folder.exists()]
     output_dir.mkdir(parents=True, exist_ok=True)
     if info.is_video:
-        _write_file(output_dir / f"{base_name}.mp4", video, written)
+        _write_file(output_dir, output_dir / f"{base_name}.mp4", video, written)
         return
 
     frames: dict[int, tuple] = {}
@@ -638,7 +684,7 @@ def _extract(tex_path: Path, output_dir: Path, all_mipmaps: bool, log, written: 
             _save_mipmap(info, mip, output_dir, base_name + (f"_{i}" if i else ""), all_mipmaps,
                          plan.get(i, []) if j == 0 else [], frames, written)
     if frames:
-        _save_gif(frames, output_dir / f"{base_name}.gif", written)
+        _save_gif(frames, output_dir, output_dir / f"{base_name}.gif", written)
     elif has_gif:
         log(f"Pillow is not installed: saved the sprite sheet of {tex_path.name} but skipped the animated GIF.")
 

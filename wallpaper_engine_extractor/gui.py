@@ -17,15 +17,16 @@ from tkinter import font as tkfont
 from urllib.parse import unquote, urlparse
 
 from wallpaper_engine_extractor import updater
+from wallpaper_engine_extractor.desktop_wallpaper import pick_wallpaper_image, set_desktop_wallpaper
 from wallpaper_engine_extractor.extractor import (
     NothingToExtract, extract_package, failure_reason, is_extracted, plan_outputs,
 )
 from wallpaper_engine_extractor.steam_finder import PACKAGE_EXTENSIONS, find_wallpaper_assets, wallpaper_from_folder
 from wallpaper_engine_extractor.tex_parser import HAS_PILLOW, extract_tex_file
 from wallpaper_engine_extractor.theme import (
-    ACCENT_COLOR, BG_COLOR, BORDER_COLOR, ERROR_COLOR, LOG_BG, MONO_FONT, PRIMARY_COLOR, PRIMARY_TEXT,
+    ACCENT_COLOR, BG_COLOR, BORDER_COLOR, ERROR_COLOR, LOG_BG, PRIMARY_COLOR, PRIMARY_TEXT,
     STRONG_BORDER, SURFACE_COLOR, TEXT_COLOR, TEXT_MUTED, WARNING_COLOR, Card, ModernButton,
-    enable_dpi_awareness, font, init_scale, px, rounded, rounded_photo, style_title_bar, upload_icon,
+    enable_dpi_awareness, font, init_scale, mono_font, px, rounded, rounded_photo, style_title_bar, upload_icon,
 )
 from wallpaper_engine_extractor.video_extractor import SUPPORTED_VIDEO_EXTENSIONS, extract_video_file
 from wallpaper_engine_extractor.wallpaper_browser import WallpaperBrowserDialog, _fit_text, _load_thumbnail
@@ -315,12 +316,14 @@ def _open_folder_command(path: Path) -> list[str]:
 def _launch_linux_open(cmd: list[str], path: Path):
     """Run gio open and silently fall back to xdg-open if gio exits non-zero (e.g. missing gvfs)."""
     try:
-        proc = subprocess.Popen(cmd, start_new_session=True)
-        if cmd[0] == "gio" and shutil.which("xdg-open"):
+        proc = subprocess.Popen(cmd, start_new_session=True)  # noqa: S603 - fixed OS opener command, no shell
+        if cmd[0] == "gio" and (xdg_open := shutil.which("xdg-open")):
             def watch():
                 try:
                     if proc.wait(timeout=4) != 0:
-                        subprocess.Popen(["xdg-open", str(path.resolve())], start_new_session=True)
+                        subprocess.Popen(  # noqa: S603 - resolved system xdg-open fallback
+                            [xdg_open, str(path.resolve())], start_new_session=True
+                        )
                 except (OSError, subprocess.TimeoutExpired):
                     pass
             threading.Thread(target=watch, daemon=True).start()
@@ -334,7 +337,7 @@ def open_folder(path: Path | None):
         return
     try:
         if sys.platform == "win32":
-            os.startfile(path)
+            os.startfile(path)  # noqa: S606 - opens the verified output folder in Windows Explorer
         else:
             _launch_linux_open(_open_folder_command(path), path)
     except OSError as e:
@@ -412,7 +415,7 @@ class App(*_APP_BASES):
         # `default=` also applies it to child Toplevels such as the wallpaper browser.
         try:
             self.iconbitmap(default=str(resource_path("assets/icon.ico")))
-        except Exception:
+        except Exception:  # noqa: S110 - iconbitmap is unsupported on some Tk/X11 builds
             pass
 
         # State
@@ -425,9 +428,12 @@ class App(*_APP_BASES):
         self.input_path_var = tk.StringVar()
         self.output_path_var = tk.StringVar(value=str(get_default_output_dir()))
         self.cleanup_non_images_var = tk.BooleanVar(value=True)
+        self.keep_audio_var = tk.BooleanVar(value=False)
+        self.main_only_var = tk.BooleanVar(value=False)
         self.is_running = False
         self.extracting = None  # input string (single) or tuple[Path, ...] (batch) of current/last run
         self.result_dir = None
+        self.main_image_path: Path | None = None
         self._syncing_var = False
         self._has_result = False
         self._run_completed = False
@@ -448,6 +454,8 @@ class App(*_APP_BASES):
         self.input_path_var.trace_add("write", self._on_input_var_write)
         self.output_path_var.trace_add("write", self._on_setting_changed)
         self.cleanup_non_images_var.trace_add("write", self._on_setting_changed)
+        self.keep_audio_var.trace_add("write", self._on_setting_changed)
+        self.main_only_var.trace_add("write", self._on_setting_changed)
 
         if self._dnd_active:
             self._register_drop_target(self)
@@ -512,6 +520,7 @@ class App(*_APP_BASES):
             self.log_text.yview_scroll(units, "units")
 
     def _on_setting_changed(self, *_):
+        self._sync_option_states()
         if self.is_running or not self._has_result or not self.input_paths:
             return
         self._reset_results()
@@ -524,6 +533,7 @@ class App(*_APP_BASES):
         self._has_result = False
         self._run_completed = False
         self.result_dir = None
+        self.main_image_path = None
         self.batch_canvas.yview_moveto(0)
 
     def _on_input_var_write(self, *_):
@@ -557,15 +567,17 @@ class App(*_APP_BASES):
         main = self.main_frame = tk.Frame(self, bg=BG_COLOR, padx=px(28), pady=px(24))
         main.pack(fill="both", expand=True)
 
-        header = tk.Frame(main, bg=BG_COLOR)
+        header = tk.Frame(main, bg=BG_COLOR, width=px(CONTENT_WIDTH))
         header.pack(fill="x")
-        tk.Label(
-            header, text="Wallpaper Engine Extractor", font=font(14, "semibold"), bg=BG_COLOR, fg=TEXT_COLOR
-        ).pack(side="left")
+        self.title_label = tk.Label(
+            header, text="Wallpaper Engine Extractor", font=font(14, "semibold"), bg=BG_COLOR, fg=TEXT_COLOR, anchor="w"
+        )
         # Packed by show_update() once a newer release is found
         self.btn_update = ModernButton(header, "", self.open_update, "accent", size=9, padx=10, pady=3)
-        # Its height is reserved from the start, so the window doesn't jump when it appears
-        tk.Frame(header, bg=BG_COLOR, height=self.btn_update.winfo_reqheight()).pack(side="right")
+        # Fixed width + reserved height so showing the update button never resizes the window on any font
+        header.configure(height=max(self.title_label.winfo_reqheight(), self.btn_update.winfo_reqheight()))
+        header.pack_propagate(False)
+        self.title_label.pack(side="left", fill="y")
         tk.Label(
             main, text="Get the image or video out of any wallpaper.", font=font(10), bg=BG_COLOR, fg=TEXT_MUTED
         ).pack(anchor="w", pady=(px(2), px(16)))
@@ -684,11 +696,24 @@ class App(*_APP_BASES):
             output_row, textvariable=self.output_path_var, state="readonly", font=font(9),
             readonlybackground=BG_COLOR, fg=TEXT_COLOR, relief="flat", bd=0, highlightthickness=0
         ).pack(side="left", fill="x", expand=True, padx=(px(8), 0))
+        chk_style = "Flat.TCheckbutton" if self.check_images[0] else "TCheckbutton"
         self.chk_cleanup = ttk.Checkbutton(
             settings, text="Only keep images and videos", variable=self.cleanup_non_images_var,
-            style="Flat.TCheckbutton" if self.check_images[0] else "TCheckbutton", takefocus=True,
+            style=chk_style, takefocus=True,
         )
         self.chk_cleanup.pack(anchor="w", pady=(px(6), 0))
+        options_row = tk.Frame(settings, bg=BG_COLOR)
+        options_row.pack(fill="x", pady=(px(2), 0))
+        self.chk_main_only = ttk.Checkbutton(
+            options_row, text="Only save main image", variable=self.main_only_var,
+            style=chk_style, takefocus=True,
+        )
+        self.chk_main_only.pack(side="left")
+        self.chk_keep_audio = ttk.Checkbutton(
+            options_row, text="Keep audio", variable=self.keep_audio_var,
+            style=chk_style, takefocus=True,
+        )
+        self.chk_keep_audio.pack(side="left", padx=(px(14), 0))
         if not HAS_PILLOW:
             tk.Label(
                 settings, text="Pillow not installed: RAW textures will be saved as BMP",
@@ -702,7 +727,7 @@ class App(*_APP_BASES):
         )
         self.log_text = tk.Text(
             self.log_frame, width=1, height=7, bg=LOG_BG, fg=TEXT_MUTED, relief="flat", bd=0,
-            padx=px(10), pady=px(8), highlightthickness=0, font=(MONO_FONT, 9), state="disabled", wrap="word"
+            padx=px(10), pady=px(8), highlightthickness=0, font=mono_font(9), state="disabled", wrap="word"
         )
         self.log_scrollbar = ttk.Scrollbar(
             self.log_frame, orient="vertical", command=self.log_text.yview, style="Log.Vertical.TScrollbar"
@@ -725,6 +750,9 @@ class App(*_APP_BASES):
         self.btn_run = ModernButton(footer, "Extract", self.start_extraction, "disabled")
         self.btn_run.pack(side="right")
         self.btn_stop = ModernButton(footer, "Stop", self.cancel_extraction, "secondary")
+        self.btn_set_wallpaper = ModernButton(
+            footer, "Set wallpaper", self.apply_desktop_wallpaper, "secondary", padx=10
+        )
         self.btn_open = ModernButton(footer, "Open folder", lambda: open_folder(self.result_dir), "primary")
         self.show_input()
 
@@ -750,6 +778,8 @@ class App(*_APP_BASES):
     def show_update(self, version: str):
         self.btn_update.restyle(f"Update to {version}")
         self.btn_update.pack(side="right")
+        room = px(CONTENT_WIDTH) - self.btn_update.winfo_reqwidth() - px(8)
+        self.title_label.configure(text=_fit("Wallpaper Engine Extractor", self.title_label["font"], room))
 
     def open_update(self):
         # The exe is its own installer, so download the new one; from source there is only the release page
@@ -926,11 +956,23 @@ class App(*_APP_BASES):
                 self.upload_icon_label.pack(pady=(0, px(10)), before=self.drop_heading)
         self.drop_zone.set_height(DROP_ZONE_COMPACT_HEIGHT if compact else DROP_ZONE_FULL_HEIGHT)
 
+    def _sync_option_states(self):
+        if self.is_running:
+            self.chk_cleanup.configure(state="disabled")
+            self.chk_keep_audio.configure(state="disabled")
+            self.chk_main_only.configure(state="disabled")
+            return
+        main_only = self.main_only_var.get()
+        self.chk_main_only.configure(state="normal")
+        self.chk_cleanup.configure(state="disabled" if main_only else "normal")
+        keep_audio_enabled = not main_only and self.cleanup_non_images_var.get()
+        self.chk_keep_audio.configure(state="normal" if keep_audio_enabled else "disabled")
+
     def _set_running_ui(self, running: bool):
         cursor = "" if running else "hand2"
         for widget in self._drop_click_widgets:
             widget.configure(cursor=cursor)
-        self.chk_cleanup.configure(state="disabled" if running else "normal")
+        self._sync_option_states()
         if running:
             self.btn_steam.restyle(variant="disabled")
             self.btn_browse.restyle(variant="disabled")
@@ -986,6 +1028,7 @@ class App(*_APP_BASES):
             run_label = f"Extract {count}" if count >= 2 else "Extract"
             self.btn_run.restyle(run_label, "primary" if count else "disabled")
         self.btn_open.pack_forget()  # the last result belongs to the previous run
+        self.btn_set_wallpaper.pack_forget()
         if self._skip_notice:
             self.btn_details.pack(side="left")
         else:
@@ -1211,7 +1254,15 @@ class App(*_APP_BASES):
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
-    def _extract_one(self, input_path: Path, output_path: Path, cleanup: bool, problems: list[str]) -> list[Path]:
+    def _extract_one(
+        self,
+        input_path: Path,
+        output_path: Path,
+        cleanup: bool,
+        problems: list[str],
+        keep_audio: bool = False,
+        main_only: bool = False,
+    ) -> list[Path]:
         suffix = input_path.suffix.lower()
         if suffix in PACKAGE_EXTENSIONS:
             return extract_package(
@@ -1220,6 +1271,8 @@ class App(*_APP_BASES):
                 cleanup_non_images=cleanup,
                 log_callback=self.log_message,
                 problems=problems,
+                keep_audio=keep_audio,
+                main_only=main_only,
             )
         if suffix == ".tex":
             self.log_message(f"Reading texture {input_path.name}...")
@@ -1231,13 +1284,22 @@ class App(*_APP_BASES):
             return [extract_video_file(input_path, output_path, log_callback=self.log_message)]
         raise ValueError("Unsupported file format")
 
-    def _attempt(self, input_path: Path, output_path: Path, cleanup: bool) -> tuple[list[Path] | None, str | None]:
+    def _attempt(
+        self,
+        input_path: Path,
+        output_path: Path,
+        cleanup: bool,
+        keep_audio: bool = False,
+        main_only: bool = False,
+    ) -> tuple[list[Path] | None, str | None]:
         """Extract one wallpaper and say how it went, as _outcome_status() takes it."""
         problems: list[str] = []
         try:
             if not os.path.isfile(input_path):
                 raise FileNotFoundError("File not found (moved or unsubscribed in Steam)")
-            paths = self._extract_one(input_path, output_path, cleanup, problems)
+            paths = self._extract_one(
+                input_path, output_path, cleanup, problems, keep_audio=keep_audio, main_only=main_only
+            )
         except NothingToExtract as e:
             return [], failure_reason(e)
         except Exception as e:
@@ -1280,6 +1342,7 @@ class App(*_APP_BASES):
         self.log_text.delete("1.0", "end")
         self.log_text.configure(state="disabled")
         self.btn_open.pack_forget()
+        self.btn_set_wallpaper.pack_forget()
         self.btn_details.pack(side="left")  # let the user watch live progress during slow extractions
         self._skip_notice = ""
 
@@ -1291,6 +1354,8 @@ class App(*_APP_BASES):
         self._reset_results()
         self._set_running_ui(True)
         cleanup = self.cleanup_non_images_var.get()
+        keep_audio = self.keep_audio_var.get()
+        main_only = self.main_only_var.get()
         self._start_polling()
 
         if len(inputs) == 1:
@@ -1307,7 +1372,9 @@ class App(*_APP_BASES):
             self._item_status = dict.fromkeys(inputs, ("Queued", TEXT_MUTED))
             self._render_batch()
             target = self.run_batch_extraction
-        self._worker = threading.Thread(target=target, args=(item, output_root, cleanup, run_id), daemon=True)
+        self._worker = threading.Thread(
+            target=target, args=(item, output_root, cleanup, run_id, keep_audio, main_only), daemon=True
+        )
         self._worker.start()
 
     def _update_batch_progress(self, run_id: int, run_key: tuple[Path, ...], pos: int, status: str, color: str):
@@ -1322,7 +1389,15 @@ class App(*_APP_BASES):
         if pos in self._batch_drawn:
             self._render_batch()
 
-    def run_extraction(self, input_path: Path, output_root: Path, cleanup: bool, run_id: int | None = None):
+    def run_extraction(
+        self,
+        input_path: Path,
+        output_root: Path,
+        cleanup: bool,
+        run_id: int | None = None,
+        keep_audio: bool = False,
+        main_only: bool = False,
+    ):
         if run_id is None:
             run_id = self._run_id
         self.log_message("Starting extraction process...\n")
@@ -1331,7 +1406,7 @@ class App(*_APP_BASES):
         except Exception as e:
             paths, note = None, failure_reason(e)
         else:
-            paths, note = self._attempt(input_path, output_path, cleanup)
+            paths, note = self._attempt(input_path, output_path, cleanup, keep_audio=keep_audio, main_only=main_only)
         if note:
             self.log_message(f"\nFinished with errors. {note}" if paths else f"\n{_outcome_status(paths, note)[0]}")
         self._post(self.show_result, paths, run_id, note)
@@ -1339,7 +1414,13 @@ class App(*_APP_BASES):
             self._drain_queue()
 
     def run_batch_extraction(
-        self, run_key: tuple[Path, ...], output_root: Path, cleanup: bool, run_id: int | None = None
+        self,
+        run_key: tuple[Path, ...],
+        output_root: Path,
+        cleanup: bool,
+        run_id: int | None = None,
+        keep_audio: bool = False,
+        main_only: bool = False,
     ):
         if run_id is None:
             run_id = self._run_id
@@ -1352,12 +1433,16 @@ class App(*_APP_BASES):
                 if self._cancel_event.is_set():
                     break
                 self.log_message(f"[{pos + 1}/{total}] {titles[input_path]}")
-                if is_extracted(input_path, output_path, cleanup_non_images=cleanup):
+                if is_extracted(
+                    input_path, output_path, cleanup_non_images=cleanup, keep_audio=keep_audio, main_only=main_only
+                ):
                     paths = note = None
                     self.log_message(f"Already extracted to {output_path}, skipped")
                 else:
                     self._post(self._update_batch_progress, run_id, run_key, pos, "Extracting\u2026", TEXT_MUTED)
-                    paths, note = self._attempt(input_path, output_path, cleanup)
+                    paths, note = self._attempt(
+                        input_path, output_path, cleanup, keep_audio=keep_audio, main_only=main_only
+                    )
                     if note and not paths:
                         self.log_message(_outcome_status(paths, note)[0])
                 outcomes.append((input_path, paths, note))
@@ -1399,17 +1484,36 @@ class App(*_APP_BASES):
         self._run_completed = bool(paths)
         if note or not paths:
             self.toggle_log(True)
-        self._offer_folder(Path(os.path.commonpath([p.parent for p in paths])) if paths else None)
+        self._offer_folder(
+            Path(os.path.commonpath([p.parent for p in paths])) if paths else None,
+            wallpaper_image=pick_wallpaper_image(paths) if paths else None,
+        )
 
-    def _offer_folder(self, folder: Path | None):
+    def apply_desktop_wallpaper(self):
+        if not self.main_image_path:
+            return
+        try:
+            set_desktop_wallpaper(self.main_image_path)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("Error", f"Could not set desktop wallpaper:\n{e}")
+            return
+        self.btn_set_wallpaper.restyle("Wallpaper set", "accent")
+        self._append_log(f"Desktop wallpaper set to: {self.main_image_path}")
+
+    def _offer_folder(self, folder: Path | None, wallpaper_image: Path | None = None):
         """Make opening folder the next step, or extracting again if there is none."""
         self.result_dir = folder
+        self.main_image_path = wallpaper_image
+        self.btn_set_wallpaper.pack_forget()
         self.btn_run.restyle(
             f"Extract {len(self.input_paths)}" if len(self.input_paths) >= 2 else "Extract",
             "secondary" if folder else "primary",
         )
         if folder:
             self.btn_open.pack(side="right", padx=(px(8), 0), before=self.btn_run)
+            if wallpaper_image:
+                self.btn_set_wallpaper.restyle("Set wallpaper", "secondary")
+                self.btn_set_wallpaper.pack(side="right", padx=(px(8), 0), before=self.btn_run)
 
     def show_batch_result(
         self,

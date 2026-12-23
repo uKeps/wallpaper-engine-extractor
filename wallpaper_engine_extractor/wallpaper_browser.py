@@ -148,6 +148,7 @@ class WallpaperBrowserDialog(tk.Toplevel):
         self._last_clicked = None  # row index for Shift+Click range selection
         self._type = None  # active type filter, None for all
         self._type_buttons = {}
+        self._sort_by = "name"  # "name" (A-Z) or "recent" (newest mtime first)
         self._cursor = 0  # keyboard position in self._visible
         self._pointer_y = None  # mouse position over the list, None when it is elsewhere
         self._photos = {}  # row index -> PhotoImage, or None if it can't be shown; oldest first
@@ -177,7 +178,7 @@ class WallpaperBrowserDialog(tk.Toplevel):
         self.after_cancel(self._poll_id)
         for mode, name in self.search_var.trace_info():
             self.search_var.trace_remove(mode, name)  # Tcl would keep the dialog alive through the trace
-        buttons = self.type_bar.winfo_children() + self.btn_select.master.winfo_children()
+        buttons = self.type_bar.winfo_children() + self.btn_select.master.winfo_children() + [self.btn_sort]
         super().destroy()
         # Free everything whose finalizer calls Tcl now, on this thread. Left to the garbage collector it
         # can run on the next worker thread, which crashes the process on Tcl 9.
@@ -240,6 +241,10 @@ class WallpaperBrowserDialog(tk.Toplevel):
             self.search_box, textvariable=self.search_var, font=font(10), bg=BG_COLOR, fg=TEXT_COLOR,
             insertbackground=TEXT_COLOR, relief="flat", bd=0, highlightthickness=0
         )
+        self.btn_sort = ModernButton(
+            self.search_box, "Sort: A\u2013Z", self._toggle_sort, "ghost", size=9, padx=8, pady=2
+        )
+        self.btn_sort.pack(side="right", padx=(px(8), 0))
         self.search_entry.pack(side="left", fill="x", expand=True, padx=(px(10), 0))
         self.search_entry.bind("<Return>", lambda e: "break")
         self.search_entry.bind("<Down>", self._focus_list)
@@ -636,6 +641,27 @@ class WallpaperBrowserDialog(tk.Toplevel):
         self._type = value
         for key, button in self._type_buttons.items():
             button.restyle(variant="secondary" if key == value else "ghost")
+        self._apply_filter()
+
+    def _toggle_sort(self):
+        """Switch between A-Z and newest-first ordering while preserving selections and cached thumbnails."""
+        self._sort_by = "recent" if self._sort_by == "name" else "name"
+        if self._sort_by == "recent":
+            self.btn_sort.restyle("Sort: Recent", "secondary")
+            key = lambda row: (row[1].asset_path is None, -row[1].mtime, row[1].title.casefold())
+        else:
+            self.btn_sort.restyle("Sort: A\u2013Z", "ghost")
+            key = lambda row: (row[1].asset_path is None, row[1].title.casefold())
+
+        selected_ids = {id(self._rows[i][1]) for i in self._selected}
+        photos_by_id = {id(self._rows[i][1]): photo for i, photo in self._photos.items()}
+        last_id = id(self._rows[self._last_clicked][1]) if self._last_clicked is not None else None
+
+        self._rows.sort(key=key)
+        self._selected = {i for i, (_text, wp) in enumerate(self._rows) if id(wp) in selected_ids}
+        self._photos = {i: photos_by_id[id(wp)] for i, (_text, wp) in enumerate(self._rows) if id(wp) in photos_by_id}
+        self._last_clicked = next((i for i, (_text, wp) in enumerate(self._rows) if id(wp) == last_id), None)
+        self._asked.clear()
         self._apply_filter()
 
     def _apply_filter(self):

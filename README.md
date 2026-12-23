@@ -21,8 +21,8 @@ Get the original image or video out of a Wallpaper Engine wallpaper. It unpacks 
 ## How to use
 
 1. Open `WallpaperExtractor.exe`.
-2. Click **Find in Steam** and pick one or several wallpapers from the list (it finds every wallpaper you've downloaded, with thumbnails, and you can search it or filter it by type). Or drag Workshop folders onto the window.
-3. Click **Extract**, then **Open folder**.
+2. Click **Find in Steam** and pick one or several wallpapers from the list (it finds every wallpaper you've downloaded, with thumbnails, search, type filter, and **A–Z / Recent** sorting). Or drag Workshop folders onto the window.
+3. Click **Extract**, then **Open folder** (or **Set wallpaper** to apply the extracted background in one click).
 
 Your files land in **`Desktop\Wallpaper Extracted\<wallpaper title>`**. Click **Change** to save somewhere else.
 
@@ -31,7 +31,7 @@ Your files land in **`Desktop\Wallpaper Extracted\<wallpaper title>`**. Click **
 - **Scene wallpapers:** every image inside, as PNG (or JPG, when that's how it was packed). Animated textures also come out as a `.gif`.
 - **The main image:** a copy of the scene's background, named after the wallpaper, at the top of its folder.
 - **Video wallpapers:** the original `.mp4` or `.webm`, copied out.
-- **Just the pictures:** "Only keep images and videos" (on by default) throws away everything else: shaders, scripts, sounds, fonts and settings files.
+- **Just the pictures:** "Only keep images and videos" (on by default) throws away everything else: shaders, scripts, sounds, fonts and settings files. Check **Keep audio** if you also want the wallpaper's music (`.mp3`, `.ogg`, `.wav`), or **Only save main image** to keep a single ready-to-use background image per wallpaper.
 - **Phone packages:** wallpapers exported for the Wallpaper Engine phone app (`.mpkg`) work like `scene.pkg`.
 
 Compressed (DXT and ETC2), LZ4-packed and animated textures are all handled. Details are in [docs/FORMAT.md](https://github.com/uKeps/wallpaper-engine-extractor/blob/master/docs/FORMAT.md).
@@ -125,6 +125,8 @@ python main.py ".../workshop/content/431960" -o out # a whole folder: one subfol
 | `--no-tex-convert` | Keep `.tex` files as they are |
 | `--all-mipmaps` | Save every mipmap size, not just the largest |
 | `--no-cleanup` | Keep everything in the package: shaders, JSON, scripts, sounds and so on |
+| `--keep-audio` | Keep audio files (`.mp3`, `.wav`, `.ogg`, etc.) when cleaning up non-image files |
+| `--main-only` | Save only the main (or composed) image for each scene wallpaper |
 | `--overwrite` | For a folder: extract again the wallpapers that are already in the output, instead of skipping them |
 | `--gui` | Open the app even when arguments are given |
 | `--list-wallpapers` | List installed Wallpaper Engine wallpapers and exit |

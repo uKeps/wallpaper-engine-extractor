@@ -60,9 +60,26 @@ else:
     ERROR_COLOR = "#dc2626"
     LOG_BG = "#fafafa"
 
-# Tk falls back to the closest system font where Segoe UI isn't installed
+# Preferred font families per platform; init_scale() picks the first installed one (fixes D8 on non-Xft Linux Tk).
+FONT_FALLBACKS = (
+    "Segoe UI", "Inter", "SF Pro Text", "Liberation Sans", "Ubuntu", "Noto Sans", "Helvetica", "DejaVu Sans",
+    "TkDefaultFont",
+)
+MONO_FALLBACKS = (
+    "Consolas", "JetBrains Mono", "SF Mono", "Liberation Mono", "Ubuntu Mono", "DejaVu Sans Mono", "Courier New",
+    "TkFixedFont",
+)
 FONT = "Segoe UI"
 MONO_FONT = "Consolas"
+
+
+def _pick_font(candidates: tuple[str, ...], available: set[str], fallback: str) -> str:
+    by_lower = {name.casefold(): name for name in available}
+    for candidate in candidates:
+        match = by_lower.get(candidate.casefold())
+        if match:
+            return match
+    return fallback
 
 
 def font(size: int, weight: str = "normal") -> tuple:
@@ -70,6 +87,11 @@ def font(size: int, weight: str = "normal") -> tuple:
     if weight == "semibold":
         return ("Segoe UI Semibold", size) if sys.platform == "win32" else (FONT, size, "bold")
     return (FONT, size, weight) if weight != "normal" else (FONT, size)
+
+
+def mono_font(size: int) -> tuple:
+    """A monospace font tuple using the active MONO_FONT family."""
+    return (MONO_FONT, size)
 
 
 # Pixel sizes are written for 96 DPI and scaled with px() once the window knows its DPI
@@ -87,8 +109,15 @@ def enable_dpi_awareness():
 
 
 def init_scale(root: tk.Misc):
-    global SCALE
+    global SCALE, FONT, MONO_FONT
     SCALE = max(1.0, root.winfo_fpixels("1i") / 96)
+    try:
+        families = set(tkfont.families(root))
+    except tk.TclError:
+        return
+    if families:
+        FONT = _pick_font(FONT_FALLBACKS, families, "TkDefaultFont")
+        MONO_FONT = _pick_font(MONO_FALLBACKS, families, "TkFixedFont")
 
 
 def px(n: float) -> int:

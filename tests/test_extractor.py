@@ -362,10 +362,10 @@ class PackageTest(unittest.TestCase):
             before = self.tree()
             total = calls = 0
             while True:
-                def log(_message):
+                def log(_message, limit=total + 1):
                     nonlocal calls
                     calls += 1
-                    if calls == total + 1:
+                    if calls == limit:
                         raise Cancelled
 
                 calls = 0
